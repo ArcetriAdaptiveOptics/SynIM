@@ -1955,8 +1955,9 @@ def invert_spd(A, xp=np):
     """
     Inverse of a symmetric positive definite matrix with a Cholesky
     factorization (only the lower triangle of A is read), on the device of xp.
-    Falls back to the pseudo-inverse if the factorization fails (A singular or
-    not positive definite). A is not modified.
+    Falls back to the pseudo-inverse, with a RuntimeWarning, if the
+    factorization fails (A singular or not positive definite). A is not
+    modified.
 
     Much faster than pinv (an SVD), also on GPUs with slow float64, and more
     accurate for covariance matrices: their condition number comes mostly from
@@ -1968,6 +1969,12 @@ def invert_spd(A, xp=np):
     inv = _solve_inplace(xp.array(A, order='F', copy=True),
                          xp.eye(n, dtype=A.dtype, order='F'), xp, positive_definite=True)
     if inv is None:
+        import warnings
+        # for a covariance this is a symptom: e.g. a null block (zero weight)
+        # gives the inverse 0, i.e. an infinite prior variance
+        warnings.warn(f"invert_spd: Cholesky factorization failed for a {n}x{n} matrix"
+                      f" (max |A| = {float(xp.abs(A).max()):.3e}): using the pseudo-inverse",
+                      RuntimeWarning, stacklevel=2)
         return xp.linalg.pinv(A)
     return inv
 

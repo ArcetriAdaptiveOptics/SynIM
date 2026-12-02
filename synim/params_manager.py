@@ -3585,6 +3585,31 @@ class ParamsManager:
             verbose=verbose_flag
         )
 
+        # A component with modes and no Cn2 (no turbulence height nearer to it
+        # than to another component) has a null covariance block: its inverse
+        # would be the pseudo-inverse 0, i.e. an infinite prior variance and an
+        # unregularized MMSE on its modes.
+        no_cn2 = [i for i, (mi, w) in enumerate(zip(mode_indices, weights))
+                  if len(mi) > 0 and w <= 0]
+        if no_cn2:
+            comp_heights = [self.params.get(f'{component_type}{idx}', {}).get('height')
+                            for idx in component_indices]
+            main_params = self.params.get('main', {})
+            airmass = 1.0 / np.cos(np.deg2rad(float(main_params.get('zenithAngleInDeg', 0.0)
+                                                    or 0.0)))
+            turb_heights = np.asarray(self.params['atmo']['heights'], dtype=float) * airmass
+            names = [f'{component_type}{component_indices[i]}' for i in no_cn2]
+            raise ValueError(
+                f"No Cn2 weight for {names}: no turbulence layer is nearer to them than to"
+                f" another {component_type}, so their covariance is null and the MMSE has no"
+                f" prior on their modes.\n"
+                f"  {component_type} heights [m]: {comp_heights}\n"
+                f"  weights: {np.round(weights, 4).tolist()}\n"
+                f"  turbulence heights (airmass-scaled) [m]: {np.round(turb_heights, 1).tolist()}\n"
+                f"Use an atmo profile with turbulence near every reconstructed {component_type}"
+                f" (e.g. the full Cn2 profile for the calibration, a reduced one via an override"
+                f" for the simulation) or reconstruct on fewer {component_type}s.")
+
         # Calculate total modes
         total_modes = sum(len(mi) for mi in mode_indices)
 

@@ -48,7 +48,8 @@ class TestInvertSpd(unittest.TestCase):
         rng = np.random.default_rng(3)
         b = rng.standard_normal((30, 10))
         a = b @ b.T  # rank 10: not positive definite
-        inv = synim.cpuArray(invert_spd(xp.asarray(a), xp=xp))
+        with self.assertWarns(RuntimeWarning):
+            inv = synim.cpuArray(invert_spd(xp.asarray(a), xp=xp))
         self.assertTrue(np.all(np.isfinite(inv)))
         np.testing.assert_allclose(inv, np.linalg.pinv(a), rtol=1e-6,
                                    atol=1e-6 * np.abs(np.linalg.pinv(a)).max())
