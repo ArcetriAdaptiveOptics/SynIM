@@ -2541,6 +2541,7 @@ class ParamsManager:
                 C_atm_blocks=cov_result['C_atm_blocks'],
                 component_indices=cov_result['component_indices'],
                 mode_indices=mode_indices,
+                component_type=component_type,
                 verbose=verbose_flag,
                 return_inverse=True
             )
