@@ -742,6 +742,21 @@ class TestComputeReferenceTilts(unittest.TestCase):
 
 
 
+class TestCheckReconMethodKeysSigma2List(unittest.TestCase):
+    """sigma2inNm2 as one value per WFS (MMSE): neutral for pinv_lo only if all <= 0."""
+
+    def _params(self, sigma2):
+        return {'sigma2_in_nm2': sigma2, 'noise_elong_model': False, 'naThicknessInM': 0.0,
+                'tGparameter': 0.0, 'n_low_modes_zero_filt': 0,
+                'reconstructor_method': 'pinv_lo', 'tt_modes': [0, 1],
+                'plate_scale_modes': [2, 3, 4], 'wfs_weights': None}
+
+    def test_list(self):
+        _check_recon_method_keys('ngs', self._params([0.0, -1.0, 0.0]))
+        with self.assertRaises(ValueError):
+            _check_recon_method_keys('ngs', self._params([0.0, 1e4, 0.0]))
+
+
 class TestResolveReconstructorMethod(unittest.TestCase):
     """Argument of compute_tomographic_reconstructor vs yml reconstructor_method."""
 

@@ -77,7 +77,9 @@ def _check_recon_method_keys(wfs_type, params):
     if method in ('pinv', 'pinv_lo'):
         # (yml key, parsed value, value is neutral)
         mmse_keys = [
-            ('sigma2inNm2', params['sigma2_in_nm2'], params['sigma2_in_nm2'] <= 0),
+            # a scalar or one value per WFS
+            ('sigma2inNm2', params['sigma2_in_nm2'],
+             bool(np.all(np.asarray(params['sigma2_in_nm2'], dtype=float) <= 0))),
             ('noise_elong_model', params['noise_elong_model'], not params['noise_elong_model']),
             ('naThicknessInM', params['naThicknessInM'], params['naThicknessInM'] == 0),
             ('tGparameter', params['tGparameter'], params['tGparameter'] == 0),
