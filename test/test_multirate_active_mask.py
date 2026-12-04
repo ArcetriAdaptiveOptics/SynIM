@@ -392,6 +392,63 @@ class TestMaskWithLowModeCutAndNoise(unittest.TestCase):
         self.assertIsNone(out['C_noise'])
 
 
+class TestPinvLoWithMask(unittest.TestCase):
+    """pinv_lo selects the active NGSs itself: the IM must reach it with all the WFSs."""
+
+    def setUp(self):
+        from synim.params_utils import compute_pinv_lo_reconstructor
+        self.compute_pinv_lo = compute_pinv_lo_reconstructor
+        polar = [(55.0, 0.0), (55.0, 120.0), (55.0, 240.0)]
+        self.pos = np.array([[r * np.cos(np.deg2rad(t)), r * np.sin(np.deg2rad(t))]
+                             for r, t in polar])
+        # tilt model: TT uniform, plate-scale mode k -> H_k p (focus, astig0, astig45)
+        hess = [np.eye(2), np.diag([1.0, -1.0]), np.array([[0.0, 1.0], [1.0, 0.0]])]
+        A = np.zeros((6, 5))
+        A[0::2, 0] = 1
+        A[1::2, 1] = 1
+        for k, H in enumerate(hess):
+            A[:, 2 + k] = (self.pos @ H.T).ravel() * 0.01
+        self.A = A
+        pm = _make_pm(n_valid=[1, 1, 1])
+        base = pm.get_wfs_params
+
+        def get_wfs_params(wtype, idx, xp_local=np):
+            out = base(wtype, idx, xp_local)
+            out['gs_pol_coo'] = list(polar[idx - 1])
+            return out
+
+        pm.get_wfs_params = get_wfs_params
+        pm.ngs_recon_params = {'reconstructor_method': 'pinv_lo', 'tt_modes': [0, 1],
+                               'plate_scale_modes': [2, 3, 4], 'wfs_weights': None}
+        self.pm = pm
+        A32 = A.astype(cpu_float_dtype)
+        patches = [
+            mock.patch.object(pm, 'compute_interaction_matrices', return_value={},
+                              create=True),
+            mock.patch.object(pm, 'assemble_interaction_matrices',
+                              side_effect=lambda **kw: (A32.copy(), 2, [[0, 1], [2, 3, 4]],
+                                                        [1, 3]), create=True),
+            mock.patch.object(pm, 'compute_reference_tilts',
+                              side_effect=lambda *a, **kw: A[:, 2:5].copy(), create=True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_mask_reaches_pinv_lo_with_all_wfs(self):
+        for mask in [(True, False, True), (False, True, False), (True, True, True)]:
+            with self.subTest(mask=mask):
+                out = self.pm.compute_tomographic_reconstructor(
+                    r0=0.15, L0=25.0, wfs_type='ngs', component_type='dm',
+                    active_wfs_mask=list(mask), verbose=False)
+                expected = self.compute_pinv_lo(
+                    self.A, self.pos, [0, 1], [2, 3, 4], active_wfs_mask=list(mask),
+                    plate_scale_tilts=self.A[:, 2:5])
+                self.assertEqual(out['reconstructor'].shape, (5, 6))
+                np.testing.assert_allclose(out['reconstructor'], expected, rtol=1e-4,
+                                           atol=1e-4 * np.abs(expected).max())
+
+
 class TestSigma2Helpers(unittest.TestCase):
 
     def test_parse(self):

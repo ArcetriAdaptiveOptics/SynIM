@@ -2,6 +2,7 @@
 
 import os
 import re
+import warnings
 import yaml
 import datetime
 from pathlib import Path
@@ -1655,6 +1656,154 @@ def compute_pseudoinverse_reconstructor(interaction_matrix, xp=np,
     return cpuArray(R_pinv)
 
 
+def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
+                                  tt_modes, plate_scale_modes,
+                                  active_wfs_mask=None, wfs_weights=None,
+                                  plate_scale_tilts=None,
+                                  dtype=np.float32, verbose=False):
+    """
+    Pseudo-inverse LO reconstructor that only reconstructs the modes the
+    active NGSs of a 3-NGS system can see (tip-tilt with 1 NGS, tip-tilt +
+    cylinder with 2, all the modes with 3).
+
+    Each NGS WFS gives one tilt (2 slopes). A plate-scale mode k gives, on the
+    NGS at field position p, the tilt t0_k + G_k p (G_k: 2x2, it includes the
+    DM altitude and the slope axes of the WFS). With the active NGSs:
+
+    - 3 NGSs: all the modes.
+    - 2 NGSs: tip-tilt + the cylinder whose curvature is along the line
+      joining the two stars (the plate scale that changes their distance).
+      The cylinder is the combination c of the plate-scale modes with
+      sum_k c_k G_k u_perp = 0, u_perp being perpendicular to that line.
+      The other plate-scale combinations are set to zero: the curvature
+      perpendicular to the line is not seen, and the saddle along the line
+      moves the stars like a rotation of the field.
+    - 1 NGS: tip-tilt only, plate scale set to zero.
+
+    With B the selected modes (columns of the identity, or c on the
+    plate-scale modes) and W the diagonal of the NGS weights (w_i on the 2
+    slopes of NGS i), the weighted least squares
+    min sum_i w_i |s_i - A_i B y|^2 give R = B pinv(W^1/2 A_active B) W^1/2.
+    Only the weight ratios matter; with 1 active NGS the system is square
+    and the weights have no effect. G_k is fitted from the tilts of the
+    plate-scale modes on the 3 NGSs (not aligned), so the cylinder does not
+    depend on the normalization of the modes. These tilts must be in one
+    frame for the 3 NGSs (plate_scale_tilts, e.g. from a reference WFS
+    without rotation, see ParamsManager.compute_reference_tilts); by default
+    the plate-scale columns of the IM are used, which is right only if the 3
+    WFSs have the same slope axes. R always uses the IM itself.
+
+    Args:
+        interaction_matrix (numpy.ndarray): IM of all the NGS WFSs
+            (n_wfs*2, n_modes), one block of 2 slopes per WFS.
+        star_positions (array-like): (n_wfs, 2) field positions x, y of the
+            NGSs, in the order of the IM blocks (any unit).
+        tt_modes (list of int): the 2 tip-tilt columns of the IM.
+        plate_scale_modes (list of int): the 3 plate-scale columns of the IM.
+        active_wfs_mask (list of bool, optional): active NGSs (default: all).
+        wfs_weights (list of float, optional): one weight > 0 per NGS,
+            proportional to 1/noise variance (default: all 1).
+        plate_scale_tilts (numpy.ndarray, optional): (n_wfs*2, 3) tilts of the
+            plate-scale modes on the NGSs in one frame, used only to define
+            the cylinder (default: the plate-scale columns of the IM).
+        dtype (data-type, optional): dtype of the returned reconstructor.
+        verbose (bool, optional): print the modes reconstructed.
+
+    Returns:
+        numpy.ndarray: reconstructor (n_modes, n_wfs*2), with zero columns
+        for the inactive WFSs.
+    """
+    A = np.asarray(cpuArray(interaction_matrix), dtype=np.float64)
+    pos = np.asarray(star_positions, dtype=np.float64)
+    n_wfs = pos.shape[0]
+    n_modes = A.shape[1]
+    tt_modes = [int(m) for m in tt_modes]
+    plate_scale_modes = [int(m) for m in plate_scale_modes]
+
+    if n_wfs != 3:
+        raise ValueError(f"pinv_lo is defined for 3 NGSs, got {n_wfs}")
+    if A.shape[0] != 2 * n_wfs:
+        raise ValueError(f"pinv_lo needs 2 slopes per WFS: the IM has {A.shape[0]} rows"
+                         f" for {n_wfs} WFSs")
+    if len(tt_modes) != 2 or len(plate_scale_modes) != 3:
+        raise ValueError(f"pinv_lo needs 2 tt_modes and 3 plate_scale_modes, got"
+                         f" {tt_modes} and {plate_scale_modes}")
+    if sorted(tt_modes + plate_scale_modes) != list(range(n_modes)):
+        raise ValueError(f"tt_modes {tt_modes} and plate_scale_modes {plate_scale_modes}"
+                         f" must cover each of the {n_modes} IM columns once")
+    if active_wfs_mask is None:
+        active_wfs_mask = [True] * n_wfs
+    active = np.flatnonzero(np.asarray(active_wfs_mask, dtype=bool))
+    if len(active_wfs_mask) != n_wfs or len(active) == 0:
+        raise ValueError(f"active_wfs_mask {active_wfs_mask} does not fit {n_wfs} WFSs")
+    if wfs_weights is None:
+        wfs_weights = [1.0] * n_wfs
+    weights = np.asarray(wfs_weights, dtype=np.float64)
+    if weights.shape != (n_wfs,) or np.any(weights <= 0):
+        raise ValueError(f"wfs_weights {wfs_weights} must be {n_wfs} values > 0"
+                         f" (exclude a NGS with active_wfs_mask)")
+
+    if len(active) == 3:
+        B = np.eye(n_modes)
+        kept = "tip-tilt + plate scale"
+    elif len(active) == 2:
+        # Fit tilt_i = t0_k + G_k p_i of each plate-scale mode on all the NGSs:
+        # unknowns [t0x, t0y, G_xx, G_xy, G_yx, G_yy], two rows per NGS
+        design = np.zeros((2 * n_wfs, 6))
+        design[0::2, 0] = 1
+        design[1::2, 1] = 1
+        design[0::2, 2:4] = pos
+        design[1::2, 4:6] = pos
+        if np.linalg.matrix_rank(design) < 6:
+            raise ValueError("pinv_lo with 2 active NGSs needs the 3 NGSs not aligned"
+                             " to define the cylinder")
+        if plate_scale_tilts is None:
+            tilts = A[:, plate_scale_modes]
+        else:
+            tilts = np.asarray(cpuArray(plate_scale_tilts), dtype=np.float64)
+            if tilts.shape != (2 * n_wfs, 3):
+                raise ValueError(f"plate_scale_tilts must be ({2 * n_wfs}, 3), got"
+                                 f" {tilts.shape}")
+        coeffs = np.linalg.lstsq(design, tilts, rcond=None)[0]                   # (6, 3)
+        G = coeffs[2:].T.reshape(3, 2, 2)                                        # (k, 2, 2)
+
+        baseline = pos[active[1]] - pos[active[0]]
+        u_perp = np.array([-baseline[1], baseline[0]]) / np.linalg.norm(baseline)
+        M = G @ u_perp                                    # (3, 2): G_k u_perp
+        # c: null vector of the 2x3 matrix M.T (a single one if rank 2)
+        _, s, vt = np.linalg.svd(M.T)
+        if s[1] <= 1e-6 * s[0]:
+            raise ValueError("pinv_lo: the plate-scale modes do not define a single"
+                             " cylinder for this pair of NGSs")
+        B = np.zeros((n_modes, 3))
+        B[tt_modes, [0, 1]] = 1
+        B[plate_scale_modes, 2] = vt[-1]
+        kept = "tip-tilt + cylinder"
+    else:
+        B = np.zeros((n_modes, 2))
+        B[tt_modes, [0, 1]] = 1
+        kept = "tip-tilt"
+
+    rows = np.concatenate([[2 * i, 2 * i + 1] for i in active])
+    sqrt_w = np.sqrt(np.repeat(weights[active], 2))[:, None]    # W^1/2, (n_rows, 1)
+    A_red = sqrt_w * (A[rows] @ B)
+    R = np.zeros((n_modes, 2 * n_wfs))
+    R[:, rows] = (B @ np.linalg.pinv(A_red, rcond=max(A_red.shape) * np.finfo(np.float64).eps)) \
+        * sqrt_w.T
+
+    cond = np.linalg.cond(A_red)
+    if cond > 1e3:
+        # e.g. 3 NGSs nearly aligned: the noise is amplified, nothing is cut
+        warnings.warn(f"pinv_lo: active NGSs {list(active)}, condition number of the"
+                      f" (weighted) interaction matrix {cond:.2e}: large noise"
+                      f" propagation")
+    if verbose:
+        print(f"  pinv_lo: active NGSs {list(active)}: {kept}"
+              f" (condition number {cond:.2e})")
+
+    return R.astype(dtype)
+
+
 def compute_mmse_reconstructor(interaction_matrix, C_atm,
                               noise_variance=None, C_noise=None,
                               cinverse=False, xp=np, dtype=np.float32,
@@ -3091,6 +3240,7 @@ __all__ = [
     'generate_cov_filename',
     'compute_layer_weights_from_turbulence',
     'compute_mmse_reconstructor',
+    'compute_pinv_lo_reconstructor',
     'invert_spd',
     'update_component_calibration_metadata',
     'compute_influence_functions_and_modalbases',
