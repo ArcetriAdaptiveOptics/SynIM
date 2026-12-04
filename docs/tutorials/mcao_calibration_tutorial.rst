@@ -104,11 +104,19 @@ Define the parameters needed for minimum-mean-square-error (MMSE) reconstructors
       # Modes to use for REF reconstruction (truth sensing)
       ref_n_modes_dm:  [50, 45, 48]
 
+In the ``lgs``, ``ngs`` and ``ref`` sub-sections, ``sigma2inNm2`` can also be
+a list with one value per WFS of the type, in the WFS order (``sh_ngs1``,
+``sh_ngs2``, ...), e.g. NGSs of different magnitudes:
+``sigma2inNm2: [1e4, 1e4, 4e4]``; a scalar is the same for all the WFSs. It is
+not used when ``noise_variance`` or ``C_noise`` are passed to
+``compute_tomographic_reconstructor``.
+
 Each sub-section can choose the reconstructor with ``reconstructor_method``:
 ``mmse`` (default), ``pinv`` or ``pinv_lo``. A key without effect for the
 chosen method is an error: with ``pinv`` and ``pinv_lo`` the MMSE noise keys
 (``sigma2inNm2``, ``noise_elong_model``, ``naThicknessInM``, ``tGparameter``,
-``n_low_modes_zero_filt``) must be removed (or ``sigma2inNm2 <= 0``).
+``n_low_modes_zero_filt``) must be removed (or ``sigma2inNm2 <= 0``, all
+the values for a list).
 
 ``pinv_lo`` is for a 3-NGS LO loop with 2 tip-tilt and 3 plate-scale modes,
 and for its multirate look-up table (``compute_multirate_reconstructors``): it
