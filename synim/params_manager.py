@@ -2554,6 +2554,7 @@ class ParamsManager:
                                         reconstructor_method=None,
                                         output_dir=None,
                                         save=False, overwrite=False,
+                                        skip_existing=False,
                                         skip_gpu_covariance=False,
                                         active_wfs_mask=None,
                                         save_inverse_covariances=False,
@@ -2593,6 +2594,14 @@ class ParamsManager:
             output_dir (str, optional): Directory for saving results
             save (bool): Whether to save the reconstructor
             overwrite (bool): Whether to overwrite existing files
+            skip_existing (bool): If True, with save=True, and the reconstructor file
+                already exists in output_dir, nothing is computed: the result has
+                'skipped' True and the file name, the matrices are None (the
+                reconstructor is not loaded). The file name does not encode every
+                parameter (e.g. mode selection, guide-star positions): a file made
+                with other parameters but the same name is kept. Ignored when
+                overwrite is True. On a skip, inverse covariance files are neither
+                checked nor written.
             skip_gpu_covariance (bool): Whether to skip GPU acceleration for covariance computation (MMSE only)
             active_wfs_mask (list of bool, optional): Mask indicating active WFSs
                 (multirate look-up table). The reconstructor is computed from the
@@ -2632,6 +2641,7 @@ class ParamsManager:
                 - 'n_slopes_per_wfs': Number of slopes per WFS
                 - 'rec_filename': Filename if saved
                 - 'reconstructor_method': Method used ('mmse', 'pinv' or 'pinv_lo')
+                - 'skipped': True if the file existed and skip_existing was set
         """
         verbose_flag = self.verbose if verbose is None else verbose
         if mmse_on_device is None:
@@ -2646,6 +2656,26 @@ class ParamsManager:
             # pinv_lo does not have
             raise ValueError(f"reconstructor_method 'pinv_lo' needs component_type 'dm',"
                              f" got '{component_type}'")
+
+        if skip_existing and save and not overwrite:
+            if output_dir is None:
+                raise ValueError("output_dir must be specified when save=True")
+            rec_filename = self._reconstructor_filename(
+                r0, L0, wfs_type, component_type, slope_method, reconstructor_method,
+                noise_variance, C_noise, active_wfs_mask)
+            rec_path = os.path.join(output_dir, rec_filename)
+            if os.path.exists(rec_path):
+                if verbose_flag:
+                    print(f"Reconstructor already exists, skipped: {rec_path}")
+                return {
+                    'reconstructor': None, 'im_full': None, 'C_atm_full': None,
+                    'C_noise': None, 'mode_indices': None, 'component_indices': None,
+                    'n_slopes_per_wfs': None, 'n_wfs': None,
+                    'rec_filename': rec_filename, 'rec_path': rec_path,
+                    'inverse_cov_files': None,
+                    'reconstructor_method': reconstructor_method,
+                    'r0': r0, 'L0': L0, 'skipped': True,
+                }
 
         if verbose_flag:
             print(f"\n{'='*70}")
@@ -2995,54 +3025,9 @@ class ParamsManager:
                 print(f"STEP 5: Saving Reconstructor")
                 print(f"-" * 70)
 
-            # Generate filename
-            config_name = (os.path.basename(self.params_file).split('.')[0]
-                        if isinstance(self.params_file, str) else "config")
-
-            zenith_suffix = self._zenith_suffix(wfs_type)
-            slope_suffix = f"_{slope_method}" if slope_method != 'derivatives' else ""
-            method_suffix = {'mmse': "", 'pinv': "_pinv", 'pinv_lo': "_pinvlo"}[reconstructor_method]
-            if reconstructor_method == 'pinv_lo':
-                wfs_weights = self._get_recon_params(wfs_type).get('wfs_weights')
-                if wfs_weights is not None:
-                    method_suffix += "_w" + "-".join(f"{w:.3g}" for w in wfs_weights)
-            rec_filename = (f"rec_{config_name}_{wfs_type}_{component_type}_"
-                        f"r0{r0:.3f}_L0{L0:.1f}{zenith_suffix}{slope_suffix}{method_suffix}")
-            
-            # Add noise parameters only for MMSE
-            if reconstructor_method == 'mmse':
-                if C_noise_from_input:
-                    rec_filename += f"_Cnoise"
-                else:
-                    if wfs_type == 'lgs':
-                        recon_params = self.lgs_recon_params
-                    elif wfs_type == 'ngs':
-                        recon_params = self.ngs_recon_params
-                    elif wfs_type == 'ref':
-                        recon_params = self.ref_recon_params
-                    else:
-                        raise ValueError(f"Invalid wfs_type: {wfs_type}")
-                        
-                    if noise_variance is None:
-                        sigma2_in_nm2 = recon_params['sigma2_in_nm2']
-                        rec_filename += f"_var{_format_sigma2(sigma2_in_nm2, '.3f', '-')}nm2"
-                    else:
-                        rec_filename += f"_var{noise_variance:.3f}uSl2"
-                if recon_params['noise_elong_model']:
-                    naThicknessInM = recon_params.get('naThicknessInM', None)
-                    tGparameter = recon_params.get('tGparameter', None)
-                    rec_filename += "_el"
-                    if naThicknessInM is not None and naThicknessInM > 0:
-                        rec_filename += f"_Na{naThicknessInM/1000:.1f}km"
-                    if tGparameter is not None and tGparameter > 0:
-                        rec_filename += f"_tg{tGparameter:.2f}"
-
-            # ==================== BINARY SUFFIX ====================
-            if active_wfs_mask is not None:
-                binary_str = "".join(["1" if m else "0" for m in active_wfs_mask])
-                rec_filename += f"_v{binary_str}"
-
-            rec_filename += ".fits"
+            rec_filename = self._reconstructor_filename(
+                r0, L0, wfs_type, component_type, slope_method, reconstructor_method,
+                noise_variance, C_noise, active_wfs_mask)
             rec_path = os.path.join(output_dir, rec_filename)
 
             # Save as Recmat (SPECULA format)
@@ -3081,8 +3066,53 @@ class ParamsManager:
             'inverse_cov_files': inverse_cov_files,
             'reconstructor_method': reconstructor_method,
             'r0': r0,
-            'L0': L0
+            'L0': L0,
+            'skipped': False,
         }
+
+    def _reconstructor_filename(self, r0, L0, wfs_type, component_type, slope_method,
+                                reconstructor_method, noise_variance=None, C_noise=None,
+                                active_wfs_mask=None):
+        """File name (with .fits) of the reconstructor saved by
+        compute_tomographic_reconstructor."""
+        config_name = (os.path.basename(self.params_file).split('.')[0]
+                       if isinstance(self.params_file, str) else "config")
+        recon_params = self._get_recon_params(wfs_type)
+
+        zenith_suffix = self._zenith_suffix(wfs_type)
+        slope_suffix = f"_{slope_method}" if slope_method != 'derivatives' else ""
+        method_suffix = {'mmse': "", 'pinv': "_pinv", 'pinv_lo': "_pinvlo"}[reconstructor_method]
+        if reconstructor_method == 'pinv_lo':
+            wfs_weights = recon_params.get('wfs_weights')
+            if wfs_weights is not None:
+                method_suffix += "_w" + "-".join(f"{w:.3g}" for w in wfs_weights)
+        rec_filename = (f"rec_{config_name}_{wfs_type}_{component_type}_"
+                        f"r0{r0:.3f}_L0{L0:.1f}{zenith_suffix}{slope_suffix}{method_suffix}")
+
+        # Add noise parameters only for MMSE
+        if reconstructor_method == 'mmse':
+            if C_noise is not None:
+                rec_filename += "_Cnoise"
+            elif noise_variance is None:
+                sigma2_in_nm2 = recon_params['sigma2_in_nm2']
+                rec_filename += f"_var{_format_sigma2(sigma2_in_nm2, '.3f', '-')}nm2"
+            else:
+                rec_filename += f"_var{noise_variance:.3f}uSl2"
+            if recon_params['noise_elong_model']:
+                naThicknessInM = recon_params.get('naThicknessInM', None)
+                tGparameter = recon_params.get('tGparameter', None)
+                rec_filename += "_el"
+                if naThicknessInM is not None and naThicknessInM > 0:
+                    rec_filename += f"_Na{naThicknessInM/1000:.1f}km"
+                if tGparameter is not None and tGparameter > 0:
+                    rec_filename += f"_tg{tGparameter:.2f}"
+
+        # Binary suffix of the active WFSs (multirate LUT)
+        if active_wfs_mask is not None:
+            binary_str = "".join(["1" if m else "0" for m in active_wfs_mask])
+            rec_filename += f"_v{binary_str}"
+
+        return rec_filename + ".fits"
 
     def _active_slope_rows(self, wfs_type, active_wfs_mask, n_slopes_total):
         """
