@@ -60,6 +60,72 @@ def _release_gpu_memory():
         xp.get_default_memory_pool().free_all_blocks()
 
 
+RECONSTRUCTOR_METHODS = ('mmse', 'pinv', 'pinv_lo')
+
+
+def _check_recon_method_keys(wfs_type, params):
+    """
+    Check that the keys of a 'reconstruction' sub-section are used by its
+    reconstructor_method: a key without effect would be misleading, so it is
+    an error (MMSE noise keys with pinv/pinv_lo, mode lists and NGS weights
+    without pinv_lo).
+    """
+    method = params['reconstructor_method']
+    if method is not None and method not in RECONSTRUCTOR_METHODS:
+        raise ValueError(f"reconstruction.{wfs_type}.reconstructor_method must be one of"
+                         f" {RECONSTRUCTOR_METHODS}, got '{method}'")
+    if method in ('pinv', 'pinv_lo'):
+        # (yml key, parsed value, value is neutral)
+        mmse_keys = [
+            # a scalar or one value per WFS
+            ('sigma2inNm2', params['sigma2_in_nm2'],
+             bool(np.all(np.asarray(params['sigma2_in_nm2'], dtype=float) <= 0))),
+            ('noise_elong_model', params['noise_elong_model'], not params['noise_elong_model']),
+            ('naThicknessInM', params['naThicknessInM'], params['naThicknessInM'] == 0),
+            ('tGparameter', params['tGparameter'], params['tGparameter'] == 0),
+            ('n_low_modes_zero_filt', params['n_low_modes_zero_filt'],
+             params['n_low_modes_zero_filt'] == 0),
+        ]
+        for key, value, neutral in mmse_keys:
+            if not neutral:
+                raise ValueError(f"reconstruction.{wfs_type}.{key} = {value} has no effect"
+                                 f" with reconstructor_method '{method}' (MMSE only):"
+                                 f" remove it")
+    lo_keys = [k for k in ('tt_modes', 'plate_scale_modes', 'wfs_weights')
+               if params.get(k) is not None]
+    if method == 'pinv_lo' and (params['tt_modes'] is None
+                                or params['plate_scale_modes'] is None):
+        raise ValueError(f"reconstruction.{wfs_type}: reconstructor_method 'pinv_lo' needs"
+                         f" tt_modes and plate_scale_modes")
+    if method != 'pinv_lo' and lo_keys:
+        raise ValueError(f"reconstruction.{wfs_type}.{lo_keys} are used only with"
+                         f" reconstructor_method 'pinv_lo': remove them")
+
+
+def _resolve_reconstructor_method(arg_method, yml_method, wfs_type):
+    """
+    Reconstructor method from the argument of compute_tomographic_reconstructor
+    and from reconstruction.<wfs_type>.reconstructor_method of the yml: the yml
+    wins when set (its keys are checked for that method, e.g. no noise keys for
+    pinv/pinv_lo), the argument cannot contradict it; 'pinv_lo' needs keys that
+    the yml accepts only with 'pinv_lo', so it must be set in the yml.
+    """
+    if arg_method is not None and arg_method not in RECONSTRUCTOR_METHODS:
+        raise ValueError(f"reconstructor_method must be one of {RECONSTRUCTOR_METHODS},"
+                         f" got '{arg_method}'")
+    if yml_method is not None:
+        if arg_method is not None and arg_method != yml_method:
+            raise ValueError(f"reconstructor_method '{arg_method}' contradicts"
+                             f" reconstruction.{wfs_type}.reconstructor_method"
+                             f" '{yml_method}' of the yml")
+        return yml_method
+    if arg_method == 'pinv_lo':
+        raise ValueError(f"reconstructor_method 'pinv_lo' must be set in the yml"
+                         f" (reconstruction.{wfs_type}), with tt_modes and"
+                         f" plate_scale_modes")
+    return arg_method or 'mmse'
+
+
 class ParamsManager:
     """
     Class for managing parameters needed to compute interaction matrices
@@ -282,6 +348,12 @@ class ParamsManager:
         # Try YAML format first (reconstruction section)
         if 'reconstruction' in self.params:
             recon_section = self.params['reconstruction']
+            top_level = [k for k in ('reconstructor_method', 'tt_modes',
+                                     'plate_scale_modes', 'wfs_weights')
+                         if k in recon_section]
+            if top_level:
+                raise ValueError(f"reconstruction.{top_level} must be in the lgs/ngs/ref"
+                                 f" sub-section")
 
             # Default values (top-level, backward compatible)
             if 'sigma2inNm2' in recon_section and 'lgs' not in recon_section \
@@ -315,13 +387,19 @@ class ParamsManager:
                 def _get_wfs_recon_params(wfs_type):
                     """Get reconstruction noise params for a specific WFS type."""
                     sub = recon_section.get(wfs_type, {})
-                    return {
+                    params = {
                         'sigma2_in_nm2':    float(sub.get('sigma2inNm2', 0.0)),
                         'noise_elong_model': sub.get('noise_elong_model', False),
                         'naThicknessInM':   float(sub.get('naThicknessInM', 0.0)),
                         'tGparameter':      float(sub.get('tGparameter', 0.0)),
                         'n_low_modes_zero_filt': int(sub.get('n_low_modes_zero_filt', 0)),
+                        'reconstructor_method': sub.get('reconstructor_method', None),
+                        'tt_modes': sub.get('tt_modes', None),
+                        'plate_scale_modes': sub.get('plate_scale_modes', None),
+                        'wfs_weights': sub.get('wfs_weights', None),
                     }
+                    _check_recon_method_keys(wfs_type, params)
+                    return params
 
                 self.lgs_recon_params = _get_wfs_recon_params('lgs')
                 self.ngs_recon_params = _get_wfs_recon_params('ngs')
@@ -2282,6 +2360,70 @@ class ParamsManager:
 
         return p_opt, pm_full_dm, pm_full_layer
 
+    def compute_reference_tilts(self, wfs_type, component_type, mode_indices,
+                                component_indices, columns, slope_method='derivatives'):
+        """
+        Tilts of some columns of the assembled IM (see assemble_interaction_matrices)
+        on the guide-star directions of the WFSs of a type, seen by a reference
+        WFS: the subapertures of each WFS, without rotation, translation and
+        magnification. The tilts then depend only on the guide-star positions and
+        on the DMs (or layers), in one frame for all the WFSs.
+
+        Args:
+            wfs_type (str): WFS type ('ngs', 'lgs', 'ref').
+            component_type (str): 'dm' or 'layer'.
+            mode_indices (list of list of int): absolute mode indices per component,
+                as returned by assemble_interaction_matrices.
+            component_indices (list of int): component indices, as returned by
+                assemble_interaction_matrices.
+            columns (list of int): columns of the assembled IM.
+            slope_method (str): slope computation method.
+
+        Returns:
+            numpy.ndarray: (n_slopes_total, len(columns)), the WFS blocks in the order
+            of the assembled IM.
+        """
+        # assembled column -> (component position, absolute mode index)
+        col_map = [(jj, mode) for jj, modes in enumerate(mode_indices) for mode in modes]
+        wfs_list_full = [wfs for wfs in self.wfs_list if wfs_type in wfs['name']]
+        blocks = []
+        for wfs in wfs_list_full:
+            block = None
+            for jj, comp_idx in enumerate(component_indices):
+                # columns of this component, and their modes
+                cols = [c for c, col in enumerate(columns) if col_map[col][0] == jj]
+                if not cols:
+                    continue
+                modes = [col_map[columns[c]][1] for c in cols]
+                params = self.prepare_interaction_matrix_params(
+                    wfs_type, int(wfs['index']),
+                    dm_index=comp_idx if component_type == 'dm' else None,
+                    layer_index=comp_idx if component_type == 'layer' else None)
+                im = synim.interaction_matrix(
+                    pup_diam_m=params['pup_diam_m'],
+                    pup_mask=to_xp(xp, params['pup_mask'], dtype=float_dtype),
+                    dm_array=to_xp(xp, params['dm_array'][:, :, modes], dtype=float_dtype),
+                    dm_mask=to_xp(xp, params['dm_mask'], dtype=float_dtype),
+                    dm_height=params['dm_height'],
+                    gs_pol_coo=params['gs_pol_coo'],
+                    gs_height=params['gs_height'],
+                    slope_method=slope_method,
+                    dm_rotation=params['dm_rotation'],
+                    wfs_nsubaps=params['wfs_nsubaps'],
+                    wfs_rotation=0.0,
+                    wfs_translation=[0.0, 0.0],
+                    wfs_mag_global=1.0,
+                    wfs_fov_arcsec=params['wfs_fov_arcsec'],
+                    idx_valid_sa=to_xp(xp, params['idx_valid_sa'], dtype=int_dtype),
+                    verbose=False,
+                )
+                im = cpuArray(im)
+                if block is None:
+                    block = np.zeros((im.shape[0], len(columns)), dtype=im.dtype)
+                block[:, cols] = im
+            blocks.append(block)
+        return np.concatenate(blocks, axis=0)
+
 
     def save_assembled_interaction_matrix(self, wfs_type='lgs', component_type='dm',
                                         output_dir=None, overwrite=False,
@@ -2384,7 +2526,7 @@ class ParamsManager:
                                         noise_variance=None,
                                         C_noise=None,
                                         slope_method='derivatives',
-                                        reconstructor_method='mmse',
+                                        reconstructor_method=None,
                                         output_dir=None,
                                         save=False, overwrite=False,
                                         skip_gpu_covariance=False,
@@ -2411,9 +2553,18 @@ class ParamsManager:
             noise_variance (float or array, optional): Noise variance per WFS (only for MMSE)
             C_noise (np.ndarray, optional): Full noise covariance matrix (only for MMSE)
             slope_method (str): Method for slope computation ('derivatives', 'telsum')
-            reconstructor_method (str): Reconstructor type ('mmse' or 'pinv').
+            reconstructor_method (str, optional): Reconstructor type ('mmse', 'pinv'
+                or 'pinv_lo'). None (default): reconstruction.<wfs_type>.reconstructor_method
+                of the yml, 'mmse' if not set there. If the yml sets it, the argument
+                must be None or the same; 'pinv_lo' must be set in the yml.
                 'mmse': Minimum Mean Square Error using atmospheric and noise covariances
                 'pinv': Simple pseudo-inverse of interaction matrix (useful for NGS with few modes)
+                'pinv_lo': pseudo-inverse of the modes the active NGSs see (tip-tilt with
+                1 NGS, tip-tilt + cylinder with 2, all with >= 3), see
+                compute_pinv_lo_reconstructor; tt_modes, plate_scale_modes and
+                (optional) wfs_weights from the yml; the cylinder (2 active NGSs) is
+                defined by the tilts of reference WFSs without rotation, see
+                compute_reference_tilts
             output_dir (str, optional): Directory for saving results
             save (bool): Whether to save the reconstructor
             overwrite (bool): Whether to overwrite existing files
@@ -2450,15 +2601,21 @@ class ParamsManager:
                 - 'component_indices': Component indices
                 - 'n_slopes_per_wfs': Number of slopes per WFS
                 - 'rec_filename': Filename if saved
-                - 'reconstructor_method': Method used ('mmse' or 'pinv')
+                - 'reconstructor_method': Method used ('mmse', 'pinv' or 'pinv_lo')
         """
         verbose_flag = self.verbose if verbose is None else verbose
         if mmse_on_device is None:
             mmse_on_device = xp is not np
 
-        # Validate reconstructor_method
-        if reconstructor_method not in ['mmse', 'pinv']:
-            raise ValueError(f"reconstructor_method must be 'mmse' or 'pinv', got '{reconstructor_method}'")
+        reconstructor_method = _resolve_reconstructor_method(
+            reconstructor_method,
+            self._get_recon_params(wfs_type).get('reconstructor_method'),
+            wfs_type)
+        if reconstructor_method == 'pinv_lo' and component_type != 'dm':
+            # on layers the LO modes would need a projection on the DMs, which
+            # pinv_lo does not have
+            raise ValueError(f"reconstructor_method 'pinv_lo' needs component_type 'dm',"
+                             f" got '{component_type}'")
 
         if verbose_flag:
             print(f"\n{'='*70}")
@@ -2663,13 +2820,15 @@ class ParamsManager:
 
         # ==================== STEP 4: Compute Reconstructor ====================
         if verbose_flag:
-            step_title = "MMSE Reconstructor" if reconstructor_method == 'mmse' else "Pseudo-Inverse Reconstructor"
+            step_title = {'mmse': "MMSE Reconstructor",
+                          'pinv': "Pseudo-Inverse Reconstructor",
+                          'pinv_lo': "LO Pseudo-Inverse Reconstructor"}[reconstructor_method]
             print(f"STEP 4: Computing {step_title}")
             print(f"-" * 70)
 
-        section_name = ("compute_mmse_reconstructor"
-                        if reconstructor_method == 'mmse'
-                        else "compute_pseudoinverse_reconstructor")
+        section_name = {'mmse': "compute_mmse_reconstructor",
+                        'pinv': "compute_pseudoinverse_reconstructor",
+                        'pinv_lo': "compute_pinv_lo_reconstructor"}[reconstructor_method]
         self._monitor.start_section(section_name)
 
         if reconstructor_method == 'mmse':
@@ -2700,6 +2859,39 @@ class ParamsManager:
             )
             del im_for_recon
             im_full = cpuArray(im_full)
+        elif reconstructor_method == 'pinv_lo':
+            recon_params = self._get_recon_params(wfs_type)
+            if recon_params.get('tt_modes') is None or recon_params.get('plate_scale_modes') is None:
+                raise ValueError(f"reconstructor_method 'pinv_lo' needs"
+                                 f" reconstruction.{wfs_type}.tt_modes and plate_scale_modes"
+                                 f" in the yml")
+            wfs_list_full = [wfs for wfs in self.wfs_list if wfs_type in wfs['name']]
+            # NGS field positions (x, y) in the order of the IM blocks, from the
+            # same polar coordinates the IMs use
+            star_positions = []
+            for wfs in wfs_list_full:
+                r, theta = self.get_wfs_params(wfs_type, int(wfs['index']),
+                                               xp_local=np)['gs_pol_coo']
+                star_positions.append([r * np.cos(np.deg2rad(theta)),
+                                       r * np.sin(np.deg2rad(theta))])
+            plate_scale_tilts = None
+            if active_wfs_mask is not None and sum(bool(m) for m in active_wfs_mask) == 2:
+                # cylinder from the geometry only: tilts seen by reference WFSs
+                plate_scale_tilts = self.compute_reference_tilts(
+                    wfs_type, component_type, mode_indices, component_indices,
+                    columns=recon_params['plate_scale_modes'],
+                    slope_method=slope_method)
+            reconstructor_reduced = compute_pinv_lo_reconstructor(
+                cpuArray(im_for_recon),
+                star_positions,
+                tt_modes=recon_params['tt_modes'],
+                plate_scale_modes=recon_params['plate_scale_modes'],
+                active_wfs_mask=active_wfs_mask,
+                wfs_weights=recon_params.get('wfs_weights'),
+                plate_scale_tilts=plate_scale_tilts,
+                dtype=cpu_float_dtype,
+                verbose=verbose_flag
+            )
         else:
             # Compute pseudo-inverse reconstructor
             from synim.params_utils import compute_pseudoinverse_reconstructor
@@ -2745,7 +2937,11 @@ class ParamsManager:
 
             zenith_suffix = self._zenith_suffix(wfs_type)
             slope_suffix = f"_{slope_method}" if slope_method != 'derivatives' else ""
-            method_suffix = "_pinv" if reconstructor_method == 'pinv' else ""
+            method_suffix = {'mmse': "", 'pinv': "_pinv", 'pinv_lo': "_pinvlo"}[reconstructor_method]
+            if reconstructor_method == 'pinv_lo':
+                wfs_weights = self._get_recon_params(wfs_type).get('wfs_weights')
+                if wfs_weights is not None:
+                    method_suffix += "_w" + "-".join(f"{w:.3g}" for w in wfs_weights)
             rec_filename = (f"rec_{config_name}_{wfs_type}_{component_type}_"
                         f"r0{r0:.3f}_L0{L0:.1f}{zenith_suffix}{slope_suffix}{method_suffix}")
             

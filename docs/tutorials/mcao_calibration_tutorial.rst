@@ -104,6 +104,38 @@ Define the parameters needed for minimum-mean-square-error (MMSE) reconstructors
       # Modes to use for REF reconstruction (truth sensing)
       ref_n_modes_dm:  [50, 45, 48]
 
+Each sub-section can choose the reconstructor with ``reconstructor_method``:
+``mmse`` (default), ``pinv`` or ``pinv_lo``. A key without effect for the
+chosen method is an error: with ``pinv`` and ``pinv_lo`` the MMSE noise keys
+(``sigma2inNm2``, ``noise_elong_model``, ``naThicknessInM``, ``tGparameter``,
+``n_low_modes_zero_filt``) must be removed (or ``sigma2inNm2 <= 0``).
+
+``pinv_lo`` is for a 3-NGS LO loop with 2 tip-tilt and 3 plate-scale modes,
+and for its multirate look-up table (``compute_multirate_reconstructors``): it
+reconstructs only what the active NGSs see, tip-tilt with 1 NGS, tip-tilt and
+the cylinder that changes the distance of the 2 stars with 2 NGSs (the other
+plate-scale modes, including the saddle that moves the stars like a field
+rotation, are set to zero), all the modes with 3 NGSs. The cylinder depends
+only on the NGS positions and on the DMs: it is defined by the tilts that
+reference WFSs without rotation, translation and magnification (computed by
+SynIM) see in the NGS directions. It needs exactly 3 WFSs with 2 slopes each
+(1x1 Shack-Hartmann) and DM modes (``component_type="dm"``: on layers the
+modes would need a projection on the DMs). The NGS weights (``wfs_weights``,
+> 0, proportional to 1/noise variance, only their ratios matter) give a
+weighted least-squares solution. ``reconstructor_method: pinv_lo`` must be set in the yml (the
+argument of ``compute_tomographic_reconstructor`` cannot select it, nor
+contradict the method set in the yml):
+
+.. code-block:: yaml
+
+    reconstruction:
+      ngs:
+        reconstructor_method: pinv_lo
+        tt_modes: [0, 1]               # columns of the NGS interaction matrix
+        plate_scale_modes: [2, 3, 4]
+        wfs_weights: [1.0, 1.0, 0.1]   # optional, default all 1
+      ngs_n_modes_dm:  [2, 0, 3]
+
 Projection Parameters
 ---------------------
 The projection operator finds DM commands that maximize correction over the target field. Define regularization and optimization directions (with weights).
