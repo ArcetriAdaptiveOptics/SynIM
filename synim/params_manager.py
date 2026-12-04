@@ -2611,6 +2611,11 @@ class ParamsManager:
             reconstructor_method,
             self._get_recon_params(wfs_type).get('reconstructor_method'),
             wfs_type)
+        if reconstructor_method == 'pinv_lo' and component_type != 'dm':
+            # on layers the LO modes would need a projection on the DMs, which
+            # pinv_lo does not have
+            raise ValueError(f"reconstructor_method 'pinv_lo' needs component_type 'dm',"
+                             f" got '{component_type}'")
 
         if verbose_flag:
             print(f"\n{'='*70}")

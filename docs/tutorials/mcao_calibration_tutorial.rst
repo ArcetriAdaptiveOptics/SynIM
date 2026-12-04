@@ -119,9 +119,10 @@ rotation, are set to zero), all the modes with 3 NGSs. The cylinder depends
 only on the NGS positions and on the DMs: it is defined by the tilts that
 reference WFSs without rotation, translation and magnification (computed by
 SynIM) see in the NGS directions. It needs exactly 3 WFSs with 2 slopes each
-(1x1 Shack-Hartmann). The NGS weights (``wfs_weights``, > 0, proportional to
-1/noise variance, only their ratios matter) give a weighted least-squares
-solution. ``reconstructor_method: pinv_lo`` must be set in the yml (the
+(1x1 Shack-Hartmann) and DM modes (``component_type="dm"``: on layers the
+modes would need a projection on the DMs). The NGS weights (``wfs_weights``,
+> 0, proportional to 1/noise variance, only their ratios matter) give a
+weighted least-squares solution. ``reconstructor_method: pinv_lo`` must be set in the yml (the
 argument of ``compute_tomographic_reconstructor`` cannot select it, nor
 contradict the method set in the yml):
 

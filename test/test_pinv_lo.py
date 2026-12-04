@@ -757,6 +757,21 @@ class TestCheckReconMethodKeysSigma2List(unittest.TestCase):
             _check_recon_method_keys('ngs', self._params([0.0, 1e4, 0.0]))
 
 
+class TestPinvLoComponentType(unittest.TestCase):
+    """pinv_lo gives DM commands: on layers it would need a projection, so it raises."""
+
+    def test_layer_raises_before_computing(self):
+        pm = ParamsManager.__new__(ParamsManager)
+        pm.verbose = False
+        pm.ngs_recon_params = {'reconstructor_method': 'pinv_lo', 'tt_modes': [0, 1],
+                               'plate_scale_modes': [2, 3, 4], 'wfs_weights': None}
+        with mock.patch.object(ParamsManager, 'compute_interaction_matrices') as cim:
+            with self.assertRaises(ValueError):
+                pm.compute_tomographic_reconstructor(r0=0.15, L0=25.0, wfs_type='ngs',
+                                                     component_type='layer')
+            cim.assert_not_called()
+
+
 class TestResolveReconstructorMethod(unittest.TestCase):
     """Argument of compute_tomographic_reconstructor vs yml reconstructor_method."""
 
