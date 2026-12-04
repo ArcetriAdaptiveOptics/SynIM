@@ -60,6 +60,31 @@ def _release_gpu_memory():
         xp.get_default_memory_pool().free_all_blocks()
 
 
+def _parse_sigma2(value):
+    """sigma2inNm2 of the yml: a scalar (all the WFSs of the type) or one value per WFS."""
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [float(v) for v in value]
+    return float(value)
+
+
+def _sigma2_per_wfs(sigma2_in_nm2, n_wfs, wfs_type):
+    """One sigma2 [nm^2] per WFS of the type, as a numpy array."""
+    if np.isscalar(sigma2_in_nm2):
+        return np.full(n_wfs, float(sigma2_in_nm2))
+    sigma2 = np.asarray(sigma2_in_nm2, dtype=float)
+    if sigma2.shape != (n_wfs,):
+        raise ValueError(f"reconstruction.{wfs_type}.sigma2inNm2 has {sigma2.size} values"
+                         f" for {n_wfs} {wfs_type.upper()} WFSs")
+    return sigma2
+
+
+def _format_sigma2(sigma2_in_nm2, fmt=".2e", sep=", "):
+    """sigma2 (scalar or one value per WFS) as a string."""
+    if np.isscalar(sigma2_in_nm2):
+        return format(float(sigma2_in_nm2), fmt)
+    return sep.join(format(float(v), fmt) for v in sigma2_in_nm2)
+
+
 class ParamsManager:
     """
     Class for managing parameters needed to compute interaction matrices
@@ -316,7 +341,7 @@ class ParamsManager:
                     """Get reconstruction noise params for a specific WFS type."""
                     sub = recon_section.get(wfs_type, {})
                     return {
-                        'sigma2_in_nm2':    float(sub.get('sigma2inNm2', 0.0)),
+                        'sigma2_in_nm2':    _parse_sigma2(sub.get('sigma2inNm2', 0.0)),
                         'noise_elong_model': sub.get('noise_elong_model', False),
                         'naThicknessInM':   float(sub.get('naThicknessInM', 0.0)),
                         'tGparameter':      float(sub.get('tGparameter', 0.0)),
@@ -337,7 +362,7 @@ class ParamsManager:
                 print(f"  Using YAML 'reconstruction' section")
                 for wt in ['lgs', 'ngs', 'ref']:
                     p = getattr(self, f'{wt}_recon_params')
-                    print(f"  [{wt.upper()}] sigma2={p['sigma2_in_nm2']:.2e},"
+                    print(f"  [{wt.upper()}] sigma2={_format_sigma2(p['sigma2_in_nm2'])},"
                           f" elong={p['noise_elong_model']},"
                           f" naThick={p['naThicknessInM']},"
                           f" tG={p['tGparameter']}")
@@ -368,7 +393,7 @@ class ParamsManager:
                 for wt in ['lgs', 'ngs', 'ref']:
                     if hasattr(self, f'{wt}_recon_params'):
                         p = getattr(self, f'{wt}_recon_params')
-                        print(f"  [{wt.upper()}] sigma2={p['sigma2_in_nm2']:.2e},"
+                        print(f"  [{wt.upper()}] sigma2={_format_sigma2(p['sigma2_in_nm2'])},"
                             f" elong={p['noise_elong_model']},"
                             f" naThick={p['naThicknessInM']},"
                             f" tG={p['tGparameter']}")
@@ -2419,6 +2444,11 @@ class ParamsManager:
             overwrite (bool): Whether to overwrite existing files
             skip_gpu_covariance (bool): Whether to skip GPU acceleration for covariance computation (MMSE only)
             active_wfs_mask (list of bool, optional): Mask indicating active WFSs
+                (multirate look-up table). The reconstructor is computed from the
+                slopes of the active WFSs only and keeps the full width, with zero
+                columns for the inactive WFSs. The noise covariance must be block
+                diagonal per WFS (true for the built-in noise models; a C_noise
+                given with correlations between WFSs raises).
             save_inverse_covariances (bool): Whether to save inverse covariance matrices for debug/comparison (MMSE only)
             inverse_cov_output_dir (str, optional): Directory for inverse covariance debug files (MMSE only)
             inverse_cov_prefix (str, optional): Prefix for inverse covariance debug filenames (MMSE only)
@@ -2445,7 +2475,7 @@ class ParamsManager:
                 - 'reconstructor': Reconstructor matrix (MMSE or pseudo-inverse)
                 - 'im_full': Full interaction matrix
                 - 'C_atm_full': Full atmospheric covariance matrix (None for pinv)
-                - 'C_noise': Noise covariance matrix (None for pinv)
+                - 'C_noise': Noise covariance matrix, all the WFSs (None for pinv)
                 - 'mode_indices': Mode indices per component
                 - 'component_indices': Component indices
                 - 'n_slopes_per_wfs': Number of slopes per WFS
@@ -2508,6 +2538,11 @@ class ParamsManager:
             print(f"  Components: {component_indices}")
             print(f"  Modes: {[len(mi) for mi in mode_indices]}")
             print()
+
+        # Multirate LUT: the IM keeps all the WFSs, so that the reconstructor has one
+        # column block per WFS; only the slopes of the active WFSs are used, the
+        # blocks of the inactive ones are zero
+        active_rows = self._active_slope_rows(wfs_type, active_wfs_mask, im_full.shape[0])
 
         # Initialize variables that may not be set for pinv
         C_atm_full_inv = None
@@ -2602,7 +2637,10 @@ class ParamsManager:
                 noise_variance=noise_variance,
                 C_noise=C_noise,
                 use_elongation=recon_params['noise_elong_model'],
-                active_wfs_mask=active_wfs_mask,
+                # all the WFSs: the active slopes are selected below (the noise
+                # covariance is block diagonal per WFS, so selecting rows and
+                # columns of its inverse is exact)
+                active_wfs_mask=None,
                 return_diagnostics=save_inverse_covariances,
                 verbose=verbose_flag
             )
@@ -2667,6 +2705,25 @@ class ParamsManager:
             print(f"STEP 4: Computing {step_title}")
             print(f"-" * 70)
 
+        C_noise_inv_full = C_noise_inv
+        if active_rows is not None:
+            rows = active_rows if isinstance(im_for_recon, np.ndarray) \
+                else xp.asarray(active_rows)
+            im_for_recon = im_for_recon[rows]
+            if C_noise_inv is not None:
+                n_slopes_total = im_full.shape[0]
+                if C_noise_inv.shape != (n_slopes_total, n_slopes_total):
+                    raise ValueError(f"With active_wfs_mask the noise covariance must cover"
+                                     f" all the WFSs: {C_noise_inv.shape}, {n_slopes_total}"
+                                     f" slopes")
+                # Selecting rows and columns of the inverse is exact only without
+                # noise correlations between active and inactive WFSs
+                inactive_rows = np.setdiff1d(np.arange(n_slopes_total), active_rows)
+                if np.any(cpuArray(C_noise_inv[np.ix_(active_rows, inactive_rows)]) != 0):
+                    raise ValueError("With active_wfs_mask the noise covariance must not"
+                                     " correlate active and inactive WFSs")
+                C_noise_inv = C_noise_inv[np.ix_(active_rows, active_rows)]
+
         section_name = ("compute_mmse_reconstructor"
                         if reconstructor_method == 'mmse'
                         else "compute_pseudoinverse_reconstructor")
@@ -2721,6 +2778,12 @@ class ParamsManager:
         else:
             reconstructor = reconstructor_reduced
 
+        if active_rows is not None:
+            reconstructor_active = reconstructor
+            reconstructor = np.zeros((reconstructor_active.shape[0], im_full.shape[0]),
+                                     dtype=reconstructor_active.dtype)
+            reconstructor[:, active_rows] = reconstructor_active
+
         if verbose_flag:
             print(f"  Reconstructor computed: {reconstructor.shape}")
             print()
@@ -2765,7 +2828,7 @@ class ParamsManager:
                         
                     if noise_variance is None:
                         sigma2_in_nm2 = recon_params['sigma2_in_nm2']
-                        rec_filename += f"_var{sigma2_in_nm2:.3f}nm2"
+                        rec_filename += f"_var{_format_sigma2(sigma2_in_nm2, '.3f', '-')}nm2"
                     else:
                         rec_filename += f"_var{noise_variance:.3f}uSl2"
                 if recon_params['noise_elong_model']:
@@ -2811,7 +2874,7 @@ class ParamsManager:
             'reconstructor': reconstructor,
             'im_full': im_full,
             'C_atm_full': C_atm_full_inv,
-            'C_noise': C_noise_inv,
+            'C_noise': C_noise_inv_full,
             'mode_indices': mode_indices,
             'component_indices': component_indices,
             'n_slopes_per_wfs': n_slopes_per_wfs,
@@ -2824,12 +2887,43 @@ class ParamsManager:
             'L0': L0
         }
 
+    def _active_slope_rows(self, wfs_type, active_wfs_mask, n_slopes_total):
+        """
+        Rows of the assembled IM (all the WFSs of the type) of the active WFSs,
+        or None when all the WFSs are active.
+        """
+        if active_wfs_mask is None or all(active_wfs_mask):
+            return None
+        wfs_list_full = [wfs for wfs in self.wfs_list if wfs_type in wfs['name']]
+        if len(active_wfs_mask) != len(wfs_list_full):
+            raise ValueError(f"active_wfs_mask {list(active_wfs_mask)} does not fit the"
+                             f" {len(wfs_list_full)} {wfs_type.upper()} WFSs")
+        if not any(active_wfs_mask):
+            raise ValueError("active_wfs_mask: no active WFS")
+        # slopes per WFS, as in assemble_interaction_matrices
+        n_slopes_list = []
+        for wfs in wfs_list_full:
+            idx_valid_sa = self.get_wfs_params(wfs_type, int(wfs['index']),
+                                               xp_local=np)['idx_valid_sa']
+            n_slopes_list.append(0 if idx_valid_sa is None else len(idx_valid_sa) * 2)
+        if sum(n_slopes_list) != n_slopes_total:
+            raise ValueError(f"{sum(n_slopes_list)} slopes of the {wfs_type.upper()} WFSs,"
+                             f" {n_slopes_total} rows in the interaction matrix")
+        offsets = np.concatenate([[0], np.cumsum(n_slopes_list)])
+        return np.concatenate([np.arange(offsets[i], offsets[i + 1])
+                               for i, active in enumerate(active_wfs_mask) if active])
+
     def compute_multirate_reconstructors(self, r0, L0,
                                          wfs_type='ngs', component_type='dm',
                                          **kwargs):
         """
         Computes all 2^N - 1 reconstruction matrices for multirate dynamic scheduling.
         Generates binary suffixes (e.g., _v101) representing the active WFS tuple.
+        Each matrix is computed from the active WFSs only and has the full width
+        (all the WFS slopes), with zero columns for the inactive WFSs, as used by
+        SPECULA ModalrecMultirate. Use MMSE: with 'pinv' a subset of WFSs can
+        leave modes unseen (e.g. plate scale with 1 NGS), which the
+        pseudo-inverse does not cut.
         """
         wfs_list = [wfs for wfs in self.wfs_list if wfs_type in wfs['name']]
         n_sensors = len(wfs_list)
@@ -3776,13 +3870,9 @@ class ParamsManager:
             sub_aps_fov = wfs_params['wfs_fov_arcsec']
             idx_valid_sa = wfs_params['idx_valid_sa']
 
-            # Get sigma2 in nm^2
-            sigma2_in_nm2 = recon_params['sigma2_in_nm2']
-            if np.isscalar(sigma2_in_nm2):
-                sigma2_nm2 = float(sigma2_in_nm2)
-            elif isinstance(sigma2_in_nm2, (list, np.ndarray)):
-                sigma2_nm2 = float(sigma2_in_nm2[i] if i < len(sigma2_in_nm2)
-                                else sigma2_in_nm2[0])
+            # Get sigma2 in nm^2 (one per WFS; a scalar is the same for all)
+            sigma2_nm2 = float(_sigma2_per_wfs(recon_params['sigma2_in_nm2'],
+                                               n_wfs, wfs_type)[i])
 
             # Convert to slope units (same as diagonal model)
             wfs_config = params[f'sh_{wfs_type}{i+1}']
@@ -4125,25 +4215,29 @@ class ParamsManager:
             recon_params = self.ref_recon_params
         else:
             raise ValueError(f"Invalid wfs_type: {wfs_type}")
-        sigma2_in_nm2 = recon_params['sigma2_in_nm2']
-        if np.isscalar(sigma2_in_nm2):
-            sigma2_in_nm2 = cpu_float_dtype(sigma2_in_nm2)
-        else:
-            sigma2_in_nm2 = np.array(sigma2_in_nm2, dtype=cpu_float_dtype)
+        # one sigma2 per WFS of the type (a scalar is the same for all)
+        sigma2_per_wfs = _sigma2_per_wfs(recon_params['sigma2_in_nm2'],
+                                         len(wfs_list_full), wfs_type)[active_indices]
 
-        sigma2_in_arcsec2 = sigma2_in_nm2 / (1./rad2arcsec * sa_side_in_m / 4. * 1e9)**2
+        sigma2_in_arcsec2 = sigma2_per_wfs / (1./rad2arcsec * sa_side_in_m / 4. * 1e9)**2
         sigma2_in_slope = sigma2_in_arcsec2 * 1./(sensor_fov/2.)**2
 
-        base_noise_variance = sigma2_in_slope
+        # one value per slope: each WFS block has n_slopes_list[i] slopes
+        base_noise_variance = np.repeat(sigma2_in_slope, n_slopes_list).astype(cpu_float_dtype)
 
         if verbose_flag:
-            print(f"    sigma2_in_nm2: {sigma2_in_nm2:.2e}")
-            print(f"    Base noise variance (fully illuminated): {base_noise_variance:.2e}")
+            print(f"    sigma2_in_nm2: {_format_sigma2(recon_params['sigma2_in_nm2'])}")
+            print(f"    Base noise variance (fully illuminated):"
+                  f" {_format_sigma2(list(sigma2_in_slope))}")
 
         # Inverse of noise covariance matrix
         C_noise_inv = np.zeros((n_slopes_total, n_slopes_total), dtype=cpu_float_dtype)
 
         if illumination_list:
+            if illumination_concat.size != n_slopes_total:
+                # np.fill_diagonal would repeat a shorter vector
+                raise ValueError(f"{illumination_concat.size} noise variances for"
+                                 f" {n_slopes_total} slopes")
             final_noise_variance = base_noise_variance / illumination_concat
             # Assign directly to diagonal
             np.fill_diagonal(C_noise_inv, 1 / final_noise_variance)

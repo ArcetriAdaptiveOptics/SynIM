@@ -104,6 +104,13 @@ Define the parameters needed for minimum-mean-square-error (MMSE) reconstructors
       # Modes to use for REF reconstruction (truth sensing)
       ref_n_modes_dm:  [50, 45, 48]
 
+In the ``lgs``, ``ngs`` and ``ref`` sub-sections, ``sigma2inNm2`` can also be
+a list with one value per WFS of the type, in the WFS order (``sh_ngs1``,
+``sh_ngs2``, ...), e.g. NGSs of different magnitudes:
+``sigma2inNm2: [1e4, 1e4, 4e4]``; a scalar is the same for all the WFSs. It is
+not used when ``noise_variance`` or ``C_noise`` are passed to
+``compute_tomographic_reconstructor``.
+
 Projection Parameters
 ---------------------
 The projection operator finds DM commands that maximize correction over the target field. Define regularization and optimization directions (with weights).
