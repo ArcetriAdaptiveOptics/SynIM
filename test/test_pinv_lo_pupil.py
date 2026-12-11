@@ -797,12 +797,34 @@ class TestTomographicReconstructorPupil(unittest.TestCase):
     def test_names_with_weights_and_mask(self):
         self.recon_params['wfs_weights'] = [1.0, 1.0, 0.1]
         out = self.rec(save=True, active_wfs_mask=[True, False, True])
-        base = 'rec_params_morfeo_standard_ngs_dm_r00.150_L025.0_pinvlo_pup_w1-1-0.1_v101'
-        self.assertEqual(self.files(), [base + '.fits', base + '_pupil.fits'])
-        self.assertEqual(out['rec_filename'], base + '.fits')
+        base = 'rec_params_morfeo_standard_ngs_dm_r00.150_L025.0_pinvlo_pup_w1-1-0.1'
+        # the active-WFS suffix _v<mask> stays the last one
+        self.assertEqual(self.files(), [base + '_pupil_v101.fits', base + '_v101.fits'])
+        self.assertEqual(out['rec_filename'], base + '_v101.fits')
 
     def test_pupil_filename_helper(self):
         self.assertEqual(_pupil_filename('a_b.fits'), 'a_b_pupil.fits')
+        self.assertEqual(_pupil_filename('a_pinvlo_pup_v011.fits'), 'a_pinvlo_pup_pupil_v011.fits')
+
+    def test_fewer_slopes_than_modes_warns(self):
+        # the 2x2 alone with 2 valid subapertures: 4 slopes for TT + 3 pupil modes
+        A = real_A()
+        n_slopes = [2, 2, 4]
+        rows = np.r_[0:4, 4:6, 8:10]                     # 2 x and 2 y slopes of the 2x2
+        with self.assertWarnsRegex(UserWarning, "condition number"):
+            compute_pinv_lo_reconstructor(
+                A[rows], STAR_POS, TT, PS, active_wfs_mask=[False, False, True],
+                n_slopes_per_wfs=n_slopes, pupil_modes=PUP, plate_scale_coeff=coeff_c())
+
+    def test_mask_smaller_than_pupil_raises(self):
+        with self.assertRaises(ValueError):
+            compute_plate_scale_coeff(DM1[:, :, 2:], MASK1, DM3[:, :, 2:], MASK3,
+                                      2 * max(MASK1.shape))
+
+    def test_index_out_of_range_raises_value_error(self):
+        pm = ParamsManager.__new__(ParamsManager)
+        with self.assertRaises(ValueError):
+            pm._plate_scale_coeff([[0, 1, 2, 3, 4], [2, 3, 4]], [0, 2], [2, 3, 4], [5, 6, 8])
 
     def test_skip_existing_needs_both_files(self):
         out1 = self.rec(save=True, skip_existing=True)

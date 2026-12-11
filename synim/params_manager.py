@@ -80,8 +80,12 @@ def _sigma2_per_wfs(sigma2_in_nm2, n_wfs, wfs_type):
 
 
 def _pupil_filename(rec_filename):
-    """File name of the pupil-mode rows of a pinv_lo reconstructor."""
+    """File name of the pupil-mode rows of a pinv_lo reconstructor: _pupil
+    before the active-WFS suffix _v<mask>, which stays the last one."""
     root, ext = os.path.splitext(rec_filename)
+    match = re.search(r'_v[01]+$', root)
+    if match:
+        return f"{root[:match.start()]}_pupil{match.group()}{ext}"
     return f"{root}_pupil{ext}"
 
 
@@ -2596,7 +2600,10 @@ class ParamsManager:
                 'pinv_lo': pseudo-inverse of the modes the active NGSs see (tip-tilt with
                 1 NGS, tip-tilt + cylinder with 2, all with >= 3), see
                 compute_pinv_lo_reconstructor; tt_modes, plate_scale_modes and
-                (optional) wfs_weights from the yml; the cylinder (2 active NGSs) is
+                (optional) pupil_modes and wfs_weights from the yml; with
+                pupil_modes the result is split in the tip-tilt + plate-scale
+                reconstructor and the pupil one (file name + '_pupil'); the
+                cylinder (2 active NGSs) is
                 defined by the tilts of reference WFSs without rotation, see
                 compute_reference_tilts
             output_dir (str, optional): Directory for saving results
@@ -2648,6 +2655,9 @@ class ParamsManager:
                 - 'component_indices': Component indices
                 - 'n_slopes_per_wfs': Number of slopes per WFS
                 - 'rec_filename': Filename if saved
+                - 'reconstructor_pupil': pinv_lo with pupil_modes: the pupil rows
+                  (on-axis focus, astigmatisms), else None
+                - 'rec_pupil_path': path of the saved pupil reconstructor, else None
                 - 'reconstructor_method': Method used ('mmse', 'pinv' or 'pinv_lo')
                 - 'skipped': True if the file existed and skip_existing was set
         """
@@ -2981,7 +2991,8 @@ class ParamsManager:
                 r, theta = wfs_params['gs_pol_coo']
                 star_positions.append([r * np.cos(np.deg2rad(theta)),
                                        r * np.sin(np.deg2rad(theta))])
-                n_slopes_list.append(len(wfs_params['idx_valid_sa']) * 2)
+                n_slopes_list.append(0 if wfs_params['idx_valid_sa'] is None
+                                     else len(wfs_params['idx_valid_sa']) * 2)
                 slope_units.append(0.5 * wfs_params['wfs_fov_arcsec'])
             plate_scale_coeff = None
             if pupil_modes is not None and max(n_slopes_list) <= 2:
@@ -3139,6 +3150,11 @@ class ParamsManager:
         plate-scale ones on another, the same absolute modes in the same order.
         """
         col_map = [(jj, mode) for jj, modes in enumerate(mode_indices) for mode in modes]
+        bad = [c for c in list(pupil_modes) + list(plate_scale_modes)
+               if not 0 <= c < len(col_map)]
+        if bad:
+            raise ValueError(f"pupil_modes / plate_scale_modes {bad}: the interaction"
+                             f" matrix has {len(col_map)} columns")
         pup = [col_map[c] for c in pupil_modes]
         ps = [col_map[c] for c in plate_scale_modes]
         if len({jj for jj, _ in pup}) != 1 or len({jj for jj, _ in ps}) != 1 \
@@ -3243,9 +3259,9 @@ class ParamsManager:
         Generates binary suffixes (e.g., _v101) representing the active WFS tuple.
         Each matrix is computed from the active WFSs only and has the full width
         (all the WFS slopes), with zero columns for the inactive WFSs, as used by
-        SPECULA ModalrecMultirate. Use MMSE: with 'pinv' a subset of WFSs can
-        leave modes unseen (e.g. plate scale with 1 NGS), which the
-        pseudo-inverse does not cut.
+        SPECULA ModalrecMultirate. Use MMSE or pinv_lo: with 'pinv' a subset of
+        WFSs can leave modes unseen (e.g. plate scale with 1 NGS), which the
+        pseudo-inverse does not cut (pinv_lo keeps only the modes seen).
         """
         wfs_list = [wfs for wfs in self.wfs_list if wfs_type in wfs['name']]
         n_sensors = len(wfs_list)
@@ -4518,7 +4534,10 @@ class ParamsManager:
         sa_side_in_m = []
         sensor_fov = []
         for original_idx in active_indices:
-            wfs_key = f"sh_{wfs_type}{int(wfs_list_full[original_idx]['index'])}"
+            wfs_entry = wfs_list_full[original_idx]
+            # the yml key (e.g. 'sh_ngs' for a single WFS), else sh_<type><index>
+            wfs_key = wfs_entry['name'] if wfs_entry['name'] in params \
+                else f"sh_{wfs_type}{int(wfs_entry['index'])}"
             wfs_params = params[wfs_key]
             sa_side_in_m.append(params['main']['pixel_pupil'] *
                                 params['main']['pixel_pitch'] /

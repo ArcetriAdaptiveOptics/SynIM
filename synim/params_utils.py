@@ -1678,7 +1678,7 @@ def compute_plate_scale_coeff(pupil_dm_array, pupil_dm_mask, ps_dm_array, ps_dm_
 
     Args:
         pupil_dm_array (numpy.ndarray): (ny, nx, n_k) modes of the pupil DM
-            (raw influence functions, as in the IMs; not normalized).
+            as used in the IMs (not cropped to the pupil).
         pupil_dm_mask (numpy.ndarray): (ny, nx) mask of the pupil DM.
         ps_dm_array (numpy.ndarray): (my, mx, n_k) the same modes of the
             plate-scale DM.
@@ -1689,6 +1689,10 @@ def compute_plate_scale_coeff(pupil_dm_array, pupil_dm_mask, ps_dm_array, ps_dm_
         numpy.ndarray: (n_k,) coefficients c_k.
     """
     half_p = pixel_pupil // 2
+    for name, mask in (('pupil', pupil_dm_mask), ('plate-scale', ps_dm_mask)):
+        if min(np.shape(mask)) < 2 * half_p:
+            raise ValueError(f"compute_plate_scale_coeff: the {name} DM mask"
+                             f" {np.shape(mask)} is smaller than the pupil ({pixel_pupil} px)")
 
     def crop(a):
         cy, cx = a.shape[0] // 2, a.shape[1] // 2
@@ -1867,7 +1871,6 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
     offsets = np.concatenate([[0], np.cumsum(n_slopes)])
     wfs_rows = [np.arange(offsets[i], offsets[i + 1]) for i in range(n_wfs)]
 
-    columns = list(tt_modes)
     kept = ["tip-tilt"]
     if len(active) == 3:
         B_ps = np.eye(3)
@@ -1930,7 +1933,11 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
     R[:, rows] = (B @ np.linalg.pinv(A_red, rcond=max(A_red.shape) * np.finfo(np.float64).eps)) \
         * sqrt_w.T
 
-    cond = np.linalg.cond(A_red)
+    # condition number over the n_kept modes: infinite if there are fewer
+    # slopes than modes (e.g. a WFS with 2 valid subapertures alone: 4 slopes,
+    # 5 modes), which np.linalg.cond of the wide matrix would not show
+    s_red = np.linalg.svd(A_red, compute_uv=False)
+    cond = s_red[0] / s_red[-1] if len(s_red) == n_kept and s_red[-1] > 0 else np.inf
     if cond > 1e3:
         # e.g. 3 NGSs nearly aligned: the noise is amplified, nothing is cut
         warnings.warn(f"pinv_lo: active NGSs {list(active)}, condition number of the"

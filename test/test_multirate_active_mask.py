@@ -528,6 +528,14 @@ class TestDiagonalNoiseSigma2List(unittest.TestCase):
         self.assertAlmostEqual(prec[1] / prec[0], 4.0, places=4)
         self.assertAlmostEqual(prec[2] / prec[0], 4.0, places=4)
 
+    def test_single_unnumbered_wfs_key(self):
+        # a single WFS with the yml key 'sh_ngs' (no number), as in params_aof.yml
+        pm = _make_noise_pm(1.0, n_valid=[N_VALID[0]])
+        pm.wfs_list = [{'name': 'sh_ngs', 'index': '1'}]
+        pm.params['sh_ngs'] = pm.params.pop('sh_ngs1')
+        c = _diag_noise_inv(pm, n_slopes_total=N_SLOPES[0])
+        self.assertEqual(c.shape, (N_SLOPES[0], N_SLOPES[0]))
+
     def test_scalar_equals_repeated_list(self):
         c_scalar = _diag_noise_inv(_make_noise_pm(3.0))
         c_list = _diag_noise_inv(_make_noise_pm([3.0, 3.0, 3.0]))

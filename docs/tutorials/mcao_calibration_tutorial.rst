@@ -159,7 +159,10 @@ by ``LinearCombination``); they give only tilts, and the curvature seen by the
 active WFS has more than one subaperture. The reconstructor is split in two
 files: the tip-tilt and plate-scale rows (``..._pinvlo_pup.fits``, for the LO
 loop) and the pupil rows, total on-axis focus and astigmatisms
-(``..._pinvlo_pup_pupil.fits``, e.g. for the focus loop):
+(``..._pinvlo_pup_pupil.fits``, e.g. for the focus loop). Both have the slopes
+of all the NGS WFSs as columns; the pupil one has 3 rows, focus and the two
+astigmatisms, in the order of ``pupil_modes``. In a multirate look-up table the
+active-WFS suffix stays the last one (``..._pinvlo_pup_pupil_v101.fits``):
 
 .. code-block:: yaml
 
