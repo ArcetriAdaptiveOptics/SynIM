@@ -4512,20 +4512,24 @@ class ParamsManager:
         if verbose_flag:
             print(f"\n  Using diagonal noise model with illumination weighting")
 
-        # Get WFS parameters
+        # Subaperture size and field of view of each active WFS (they can differ,
+        # e.g. 1x1 and 2x2 NGS WFSs)
         params = self.params
-        wfs_params = params[f'sh_{wfs_type}1']
-
-        sa_side_in_m = (params['main']['pixel_pupil'] *
-                    params['main']['pixel_pitch'] /
-                    wfs_params['subap_on_diameter'])
-
-        subap_npx = wfs_params.get('subap_npx', wfs_params.get('sensor_npx'))
-        if subap_npx is None:
-            raise KeyError(f"Neither 'subap_npx' nor 'sensor_npx' found "
-                        f"in params['sh_{wfs_type}1']")
-
-        sensor_fov = wfs_params['sensor_pxscale'] * subap_npx
+        sa_side_in_m = []
+        sensor_fov = []
+        for original_idx in active_indices:
+            wfs_key = f"sh_{wfs_type}{int(wfs_list_full[original_idx]['index'])}"
+            wfs_params = params[wfs_key]
+            sa_side_in_m.append(params['main']['pixel_pupil'] *
+                                params['main']['pixel_pitch'] /
+                                wfs_params['subap_on_diameter'])
+            subap_npx = wfs_params.get('subap_npx', wfs_params.get('sensor_npx'))
+            if subap_npx is None:
+                raise KeyError(f"Neither 'subap_npx' nor 'sensor_npx' found "
+                               f"in params['{wfs_key}']")
+            sensor_fov.append(wfs_params['sensor_pxscale'] * subap_npx)
+        sa_side_in_m = np.array(sa_side_in_m)
+        sensor_fov = np.array(sensor_fov)
         rad2arcsec = 3600. * 180. / np.pi
 
         # Convert sigma2_in_nm2 to slope units

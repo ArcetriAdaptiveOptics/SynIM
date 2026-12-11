@@ -36,9 +36,10 @@ def _make_pm(n_valid_per_wfs, low_idx_per_wfs):
     pm.pup_mask = np.ones((4, 4))
     pm.params = {
         'main': {'pixel_pupil': 8, 'pixel_pitch': 0.1},
-        'sh_lgs1': {'subap_on_diameter': 4, 'subap_npx': 6,
-                    'sensor_pxscale': 0.5},
     }
+    for i in range(len(n_valid_per_wfs)):
+        pm.params[f'sh_lgs{i + 1}'] = {'subap_on_diameter': 4, 'subap_npx': 6,
+                                       'sensor_pxscale': 0.5}
     pm.lgs_recon_params = {'sigma2_in_nm2': BASE_SIGMA2_NM2}
 
     def get_wfs_params(wfs_type, idx, xp_local=np):
