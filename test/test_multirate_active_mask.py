@@ -51,7 +51,7 @@ def _make_pm(n_valid=N_VALID, wfs_type='ngs'):
     def get_wfs_params(wtype, idx, xp_local=np):
         n = n_valid[idx - 1]
         return {'idx_valid_sa': None if n is None else np.arange(n * 2).reshape(n, 2),
-                'wfs_nsubaps': 4, 'wfs_rotation': 0.0,
+                'wfs_nsubaps': 4, 'wfs_rotation': 0.0, 'wfs_fov_arcsec': 2.0,
                 'wfs_translation': (0.0, 0.0), 'wfs_magnification': 1.0}
 
     pm.get_wfs_params = get_wfs_params
@@ -486,8 +486,10 @@ def _make_noise_pm(sigma2, n_valid=N_VALID):
     pm.pup_mask = np.ones((4, 4))
     pm.params = {
         'main': {'pixel_pupil': 8, 'pixel_pitch': 0.1},
-        'sh_ngs1': {'subap_on_diameter': 4, 'subap_npx': 6, 'sensor_pxscale': 0.5},
     }
+    for i in range(len(n_valid)):
+        pm.params[f'sh_ngs{i + 1}'] = {'subap_on_diameter': 4, 'subap_npx': 6,
+                                       'sensor_pxscale': 0.5}
     pm.ngs_recon_params = {'sigma2_in_nm2': sigma2, 'noise_elong_model': False}
     return pm
 
@@ -513,6 +515,26 @@ class TestDiagonalNoiseSigma2List(unittest.TestCase):
             for j in range(3):
                 # variance_j / variance_i = s_j / s_i = precision_i / precision_j
                 self.assertAlmostEqual(prec[i][0] / prec[j][0], s[j] / s[i], places=5)
+
+    def test_geometry_of_each_wfs(self):
+        # same sigma2 in nm^2: the tilt variance in arcsec^2 scales as 1/d^2
+        # (d subaperture side), in slope units as 1/(d^2 (FoV/2)^2).
+        # WFS 2: 2x larger subapertures (variance /4); WFS 3: FoV x2 (variance /4)
+        pm = _make_noise_pm(1.0)
+        pm.params['sh_ngs2']['subap_on_diameter'] = 2
+        pm.params['sh_ngs3']['sensor_pxscale'] = 1.0
+        d = np.diag(_diag_noise_inv(pm))
+        prec = [d[OFFSETS[i]] for i in range(3)]          # 1/variance
+        self.assertAlmostEqual(prec[1] / prec[0], 4.0, places=4)
+        self.assertAlmostEqual(prec[2] / prec[0], 4.0, places=4)
+
+    def test_single_unnumbered_wfs_key(self):
+        # a single WFS with the yml key 'sh_ngs' (no number), as in params_aof.yml
+        pm = _make_noise_pm(1.0, n_valid=[N_VALID[0]])
+        pm.wfs_list = [{'name': 'sh_ngs', 'index': '1'}]
+        pm.params['sh_ngs'] = pm.params.pop('sh_ngs1')
+        c = _diag_noise_inv(pm, n_slopes_total=N_SLOPES[0])
+        self.assertEqual(c.shape, (N_SLOPES[0], N_SLOPES[0]))
 
     def test_scalar_equals_repeated_list(self):
         c_scalar = _diag_noise_inv(_make_noise_pm(3.0))
