@@ -51,7 +51,7 @@ def _make_pm(n_valid=N_VALID, wfs_type='ngs'):
     def get_wfs_params(wtype, idx, xp_local=np):
         n = n_valid[idx - 1]
         return {'idx_valid_sa': None if n is None else np.arange(n * 2).reshape(n, 2),
-                'wfs_nsubaps': 4, 'wfs_rotation': 0.0,
+                'wfs_nsubaps': 4, 'wfs_rotation': 0.0, 'wfs_fov_arcsec': 2.0,
                 'wfs_translation': (0.0, 0.0), 'wfs_magnification': 1.0}
 
     pm.get_wfs_params = get_wfs_params

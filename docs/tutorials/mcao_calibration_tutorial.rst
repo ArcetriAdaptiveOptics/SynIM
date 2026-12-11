@@ -126,11 +126,13 @@ plate-scale modes, including the saddle that moves the stars like a field
 rotation, are set to zero), all the modes with 3 NGSs. The cylinder depends
 only on the NGS positions and on the DMs: it is defined by the tilts that
 reference WFSs without rotation, translation and magnification (computed by
-SynIM) see in the NGS directions. It needs exactly 3 WFSs with 2 slopes each
-(1x1 Shack-Hartmann) and DM modes (``component_type="dm"``: on layers the
-modes would need a projection on the DMs). The NGS weights (``wfs_weights``,
-> 0, proportional to 1/noise variance, only their ratios matter) give a
-weighted least-squares solution. ``reconstructor_method: pinv_lo`` must be set in the yml (the
+SynIM) see in the NGS directions. It needs exactly 3 WFSs and DM modes
+(``component_type="dm"``: on layers the modes would need a projection on the
+DMs). The NGS weights (``wfs_weights``, > 0, default 1, only their ratios
+matter) weight the slopes of each WFS: a weighted least-squares solution, not
+an MMSE (no noise model: e.g. with WFSs of different subapertures or fields of
+view the weights are the user's choice).
+``reconstructor_method: pinv_lo`` must be set in the yml (the
 argument of ``compute_tomographic_reconstructor`` cannot select it, nor
 contradict the method set in the yml):
 
@@ -143,6 +145,31 @@ contradict the method set in the yml):
         plate_scale_modes: [2, 3, 4]
         wfs_weights: [1.0, 1.0, 0.1]   # optional, default all 1
       ngs_n_modes_dm:  [2, 0, 3]
+
+With 1x1 WFSs only, pupil focus and astigmatisms give no tilt. A WFS with more
+subapertures (e.g. a 2x2 Shack-Hartmann) sees them: then the pupil modes
+(``pupil_modes``: focus and astigmatisms of the pupil DM, modes 2, 3, 4 as
+the plate-scale ones of the altitude DM, as SPECULA ``LinearCombination``
+expects) must be in the interaction matrix,
+otherwise they would be taken as plate scale. The plate-scale columns are then
+those of the true plate-scale modes, DM_ps,k - c_k DM_pup,k, with no on-axis
+focus/astigmatism (c_k as in SPECULA ``platescale_coeff``, applied at run time
+by ``LinearCombination``); they give only tilts, and the curvature seen by the
+2x2 is that of the pupil modes. The pupil modes are reconstructed when an
+active WFS has more than one subaperture. The reconstructor is split in two
+files: the tip-tilt and plate-scale rows (``..._pinvlo_pup.fits``, for the LO
+loop) and the pupil rows, total on-axis focus and astigmatisms
+(``..._pinvlo_pup_pupil.fits``, e.g. for the focus loop):
+
+.. code-block:: yaml
+
+    reconstruction:
+      ngs:
+        reconstructor_method: pinv_lo
+        tt_modes: [0, 1]               # DM1 modes 0, 1
+        pupil_modes: [2, 3, 4]         # DM1 modes 2, 3, 4
+        plate_scale_modes: [5, 6, 7]   # DM3 modes 2, 3, 4
+      ngs_n_modes_dm:  [5, 0, 3]
 
 Projection Parameters
 ---------------------

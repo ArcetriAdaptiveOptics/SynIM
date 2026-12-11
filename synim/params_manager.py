@@ -1,4 +1,5 @@
 import os
+import warnings
 import re
 import numpy as np
 import matplotlib.pyplot as plt
@@ -78,6 +79,12 @@ def _sigma2_per_wfs(sigma2_in_nm2, n_wfs, wfs_type):
     return sigma2
 
 
+def _pupil_filename(rec_filename):
+    """File name of the pupil-mode rows of a pinv_lo reconstructor."""
+    root, ext = os.path.splitext(rec_filename)
+    return f"{root}_pupil{ext}"
+
+
 def _format_sigma2(sigma2_in_nm2, fmt=".2e", sep=", "):
     """sigma2 (scalar or one value per WFS) as a string."""
     if np.isscalar(sigma2_in_nm2):
@@ -116,7 +123,7 @@ def _check_recon_method_keys(wfs_type, params):
                 raise ValueError(f"reconstruction.{wfs_type}.{key} = {value} has no effect"
                                  f" with reconstructor_method '{method}' (MMSE only):"
                                  f" remove it")
-    lo_keys = [k for k in ('tt_modes', 'plate_scale_modes', 'wfs_weights')
+    lo_keys = [k for k in ('tt_modes', 'plate_scale_modes', 'pupil_modes', 'wfs_weights')
                if params.get(k) is not None]
     if method == 'pinv_lo' and (params['tt_modes'] is None
                                 or params['plate_scale_modes'] is None):
@@ -374,7 +381,7 @@ class ParamsManager:
         if 'reconstruction' in self.params:
             recon_section = self.params['reconstruction']
             top_level = [k for k in ('reconstructor_method', 'tt_modes',
-                                     'plate_scale_modes', 'wfs_weights')
+                                     'plate_scale_modes', 'pupil_modes', 'wfs_weights')
                          if k in recon_section]
             if top_level:
                 raise ValueError(f"reconstruction.{top_level} must be in the lgs/ngs/ref"
@@ -421,6 +428,7 @@ class ParamsManager:
                         'reconstructor_method': sub.get('reconstructor_method', None),
                         'tt_modes': sub.get('tt_modes', None),
                         'plate_scale_modes': sub.get('plate_scale_modes', None),
+                        'pupil_modes': sub.get('pupil_modes', None),
                         'wfs_weights': sub.get('wfs_weights', None),
                     }
                     _check_recon_method_keys(wfs_type, params)
@@ -2664,10 +2672,16 @@ class ParamsManager:
                 r0, L0, wfs_type, component_type, slope_method, reconstructor_method,
                 noise_variance, C_noise, active_wfs_mask)
             rec_path = os.path.join(output_dir, rec_filename)
-            if os.path.exists(rec_path):
+            rec_pupil_path = None
+            if reconstructor_method == 'pinv_lo' and \
+                    self._get_recon_params(wfs_type).get('pupil_modes') is not None:
+                rec_pupil_path = os.path.join(output_dir, _pupil_filename(rec_filename))
+            if os.path.exists(rec_path) and \
+                    (rec_pupil_path is None or os.path.exists(rec_pupil_path)):
                 if verbose_flag:
                     print(f"Reconstructor already exists, skipped: {rec_path}")
                 return {
+                    'reconstructor_pupil': None, 'rec_pupil_path': rec_pupil_path,
                     'reconstructor': None, 'im_full': None, 'C_atm_full': None,
                     'C_noise': None, 'mode_indices': None, 'component_indices': None,
                     'n_slopes_per_wfs': None, 'n_wfs': None,
@@ -2953,29 +2967,54 @@ class ParamsManager:
                 raise ValueError(f"reconstructor_method 'pinv_lo' needs"
                                  f" reconstruction.{wfs_type}.tt_modes and plate_scale_modes"
                                  f" in the yml")
+            pupil_modes = recon_params.get('pupil_modes')
+            ps_modes = recon_params['plate_scale_modes']
             wfs_list_full = [wfs for wfs in self.wfs_list if wfs_type in wfs['name']]
             # NGS field positions (x, y) in the order of the IM blocks, from the
-            # same polar coordinates the IMs use
+            # same polar coordinates the IMs use; slopes per WFS and arcsec per
+            # slope unit (SynIM slopes are tilts over half the subaperture FoV)
             star_positions = []
+            n_slopes_list = []
+            slope_units = []
             for wfs in wfs_list_full:
-                r, theta = self.get_wfs_params(wfs_type, int(wfs['index']),
-                                               xp_local=np)['gs_pol_coo']
+                wfs_params = self.get_wfs_params(wfs_type, int(wfs['index']), xp_local=np)
+                r, theta = wfs_params['gs_pol_coo']
                 star_positions.append([r * np.cos(np.deg2rad(theta)),
                                        r * np.sin(np.deg2rad(theta))])
+                n_slopes_list.append(len(wfs_params['idx_valid_sa']) * 2)
+                slope_units.append(0.5 * wfs_params['wfs_fov_arcsec'])
+            plate_scale_coeff = None
+            if pupil_modes is not None and max(n_slopes_list) <= 2:
+                warnings.warn(f"reconstruction.{wfs_type}.pupil_modes: all the WFSs have"
+                              f" one subaperture, the pupil modes are not seen and their"
+                              f" reconstructor is zero")
+            if pupil_modes is not None:
+                plate_scale_coeff = self._plate_scale_coeff(
+                    mode_indices, component_indices, pupil_modes, ps_modes)
+                if verbose_flag:
+                    print(f"  plate-scale coefficients c_k: {plate_scale_coeff}")
             plate_scale_tilts = None
             if active_wfs_mask is not None and sum(bool(m) for m in active_wfs_mask) == 2:
-                # cylinder from the geometry only: tilts seen by reference WFSs
-                plate_scale_tilts = self.compute_reference_tilts(
+                # cylinder from the geometry only: slopes seen by reference WFSs,
+                # of the true plate-scale modes a_ps,k - c_k a_pup,k
+                columns = list(ps_modes) + (list(pupil_modes) if pupil_modes else [])
+                ref = self.compute_reference_tilts(
                     wfs_type, component_type, mode_indices, component_indices,
-                    columns=recon_params['plate_scale_modes'],
-                    slope_method=slope_method)
+                    columns=columns, slope_method=slope_method)
+                plate_scale_tilts = ref[:, :3]
+                if pupil_modes is not None:
+                    plate_scale_tilts = plate_scale_tilts - ref[:, 3:] * plate_scale_coeff
             reconstructor_reduced = compute_pinv_lo_reconstructor(
                 cpuArray(im_for_recon),
                 star_positions,
                 tt_modes=recon_params['tt_modes'],
-                plate_scale_modes=recon_params['plate_scale_modes'],
+                plate_scale_modes=ps_modes,
                 active_wfs_mask=active_wfs_mask,
                 wfs_weights=recon_params.get('wfs_weights'),
+                n_slopes_per_wfs=n_slopes_list,
+                slope_units=slope_units,
+                pupil_modes=pupil_modes,
+                plate_scale_coeff=plate_scale_coeff,
                 plate_scale_tilts=plate_scale_tilts,
                 dtype=cpu_float_dtype,
                 verbose=verbose_flag
@@ -3007,13 +3046,27 @@ class ParamsManager:
                                      dtype=reconstructor_active.dtype)
             reconstructor[:, active_rows] = reconstructor_active
 
+        # pinv_lo with pupil modes: the tip-tilt + plate-scale rows (LO loop) and
+        # the pupil rows (on-axis focus/astigmatisms) go to two reconstructors
+        reconstructor_pupil = None
+        if reconstructor_method == 'pinv_lo' and \
+                self._get_recon_params(wfs_type).get('pupil_modes') is not None:
+            recon_params = self._get_recon_params(wfs_type)
+            lo_rows = sorted(list(recon_params['tt_modes'])
+                             + list(recon_params['plate_scale_modes']))
+            reconstructor_pupil = reconstructor[sorted(recon_params['pupil_modes'])]
+            reconstructor = reconstructor[lo_rows]
+
         if verbose_flag:
             print(f"  Reconstructor computed: {reconstructor.shape}")
+            if reconstructor_pupil is not None:
+                print(f"  Pupil-mode reconstructor: {reconstructor_pupil.shape}")
             print()
 
         # ==================== STEP 5: Save if requested ====================
         rec_filename = None
         rec_path = None
+        rec_pupil_path = None
 
         if save:
             if output_dir is None:
@@ -3036,9 +3089,15 @@ class ParamsManager:
                 norm_factor=1.0
             )
             recmat_obj.save(rec_path, overwrite=True)
+            if reconstructor_pupil is not None:
+                rec_pupil_path = os.path.join(output_dir, _pupil_filename(rec_filename))
+                Recmat(recmat=reconstructor_pupil, norm_factor=1.0).save(
+                    rec_pupil_path, overwrite=True)
 
             if verbose_flag:
                 print(f"  Saved: {rec_filename}")
+                if reconstructor_pupil is not None:
+                    print(f"  Saved: {os.path.basename(rec_pupil_path)}")
                 print()
 
         # ==================== Summary ====================
@@ -3063,12 +3122,46 @@ class ParamsManager:
             'n_wfs': n_wfs if 'n_wfs' in locals() else None,
             'rec_filename': rec_filename,
             'rec_path': rec_path,
+            'reconstructor_pupil': reconstructor_pupil,
+            'rec_pupil_path': rec_pupil_path,
             'inverse_cov_files': inverse_cov_files,
             'reconstructor_method': reconstructor_method,
             'r0': r0,
             'L0': L0,
             'skipped': False,
         }
+
+    def _plate_scale_coeff(self, mode_indices, component_indices, pupil_modes,
+                           plate_scale_modes):
+        """
+        c_k of the true plate-scale modes (see compute_plate_scale_coeff) for
+        columns of the assembled IM: the pupil columns on one DM, the
+        plate-scale ones on another, the same absolute modes in the same order.
+        """
+        col_map = [(jj, mode) for jj, modes in enumerate(mode_indices) for mode in modes]
+        pup = [col_map[c] for c in pupil_modes]
+        ps = [col_map[c] for c in plate_scale_modes]
+        if len({jj for jj, _ in pup}) != 1 or len({jj for jj, _ in ps}) != 1 \
+                or pup[0][0] == ps[0][0]:
+            raise ValueError(f"pupil_modes {list(pupil_modes)} must be on one DM and"
+                             f" plate_scale_modes {list(plate_scale_modes)} on another one")
+        if [m for _, m in pup] != [m for _, m in ps]:
+            raise ValueError(f"pupil_modes and plate_scale_modes must be the same DM modes"
+                             f" in the same order, got {[m for _, m in pup]} and"
+                             f" {[m for _, m in ps]}")
+        modes = [m for _, m in pup]
+        if modes != [2, 3, 4]:
+            # SPECULA platescale_coeff and LinearCombination use modes 2-4
+            raise ValueError(f"pupil_modes and plate_scale_modes must be the DM modes"
+                             f" [2, 3, 4] (focus and astigmatisms), got {modes}")
+        pup_dm = self.get_component_params(component_indices[pup[0][0]], xp_local=np,
+                                           float_dtype_local=cpu_float_dtype)
+        ps_dm = self.get_component_params(component_indices[ps[0][0]], xp_local=np,
+                                          float_dtype_local=cpu_float_dtype)
+        return compute_plate_scale_coeff(
+            cpuArray(pup_dm['dm_array'])[:, :, modes], pup_dm['dm_mask'],
+            cpuArray(ps_dm['dm_array'])[:, :, modes], ps_dm['dm_mask'],
+            self.pixel_pupil)
 
     def _reconstructor_filename(self, r0, L0, wfs_type, component_type, slope_method,
                                 reconstructor_method, noise_variance=None, C_noise=None,
@@ -3083,6 +3176,8 @@ class ParamsManager:
         slope_suffix = f"_{slope_method}" if slope_method != 'derivatives' else ""
         method_suffix = {'mmse': "", 'pinv': "_pinv", 'pinv_lo': "_pinvlo"}[reconstructor_method]
         if reconstructor_method == 'pinv_lo':
+            if recon_params.get('pupil_modes') is not None:
+                method_suffix += "_pup"
             wfs_weights = recon_params.get('wfs_weights')
             if wfs_weights is not None:
                 method_suffix += "_w" + "-".join(f"{w:.3g}" for w in wfs_weights)

@@ -1656,62 +1656,154 @@ def compute_pseudoinverse_reconstructor(interaction_matrix, xp=np,
     return cpuArray(R_pinv)
 
 
+def compute_plate_scale_coeff(pupil_dm_array, pupil_dm_mask, ps_dm_array, ps_dm_mask,
+                              pixel_pupil):
+    """
+    Coefficients c_k of the true plate-scale modes DM_ps,k - c_k DM_pup,k,
+    which have no on-axis focus/astigmatism: c_k is the component of mode k
+    of the plate-scale DM on mode k of the pupil DM, over the on-axis pupil.
+
+    Same definition as specula.lib.platescale_coeff, used at run time by
+    LinearCombination (it adds -c_k x_k on the pupil DM to the plate-scale
+    command x_k): the central pixel_pupil x pixel_pupil region of each DM,
+    the pupil DM mask as pupil, the mean over the pupil removed, and
+    c_k = diag(pinv(P) Q), P and Q the (n_pixels, n_k) pupil and plate-scale
+    DM modes.
+
+    c_k must be computed on the modes as used in the IMs: SynIM normalizes
+    them to unit RMS, so c_k = (rms_P / rms_Q) c_k,SPECULA (rms of the raw
+    modes), the same as SPECULA for unit-RMS raw modes. The true plate-scale
+    shape is the same: only the gain of the plate-scale command differs, as
+    for any SynIM IM of modes that do not have unit RMS.
+
+    Args:
+        pupil_dm_array (numpy.ndarray): (ny, nx, n_k) modes of the pupil DM
+            (raw influence functions, as in the IMs; not normalized).
+        pupil_dm_mask (numpy.ndarray): (ny, nx) mask of the pupil DM.
+        ps_dm_array (numpy.ndarray): (my, mx, n_k) the same modes of the
+            plate-scale DM.
+        ps_dm_mask (numpy.ndarray): (my, mx) mask of the plate-scale DM.
+        pixel_pupil (int): pupil size in pixels.
+
+    Returns:
+        numpy.ndarray: (n_k,) coefficients c_k.
+    """
+    half_p = pixel_pupil // 2
+
+    def crop(a):
+        cy, cx = a.shape[0] // 2, a.shape[1] // 2
+        return a[cy - half_p:cy + half_p, cx - half_p:cx + half_p]
+
+    pupil_dm_array = np.asarray(cpuArray(pupil_dm_array), dtype=np.float64)
+    ps_dm_array = np.asarray(cpuArray(ps_dm_array), dtype=np.float64)
+    pupil_dm_mask = np.asarray(cpuArray(pupil_dm_mask))
+    ps_dm_mask = np.asarray(cpuArray(ps_dm_mask))
+    if pupil_dm_array.shape[2] != ps_dm_array.shape[2]:
+        raise ValueError(f"compute_plate_scale_coeff: {pupil_dm_array.shape[2]} pupil"
+                         f" modes and {ps_dm_array.shape[2]} plate-scale modes")
+    pup = crop(pupil_dm_mask) > 0.5
+    # the modes are zero outside their DM mask (also the pupil DM: its mask is the pupil)
+    p_modes = crop(pupil_dm_array * (pupil_dm_mask > 0.5)[:, :, None])[pup]     # (n_pix, n_k)
+    q_modes = crop(ps_dm_array * (ps_dm_mask > 0.5)[:, :, None])[pup]          # (n_pix, n_k)
+    p_modes = p_modes - p_modes.mean(axis=0)
+    q_modes = q_modes - q_modes.mean(axis=0)
+    return np.diag(np.linalg.pinv(p_modes) @ q_modes)
+
+
 def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
                                   tt_modes, plate_scale_modes,
                                   active_wfs_mask=None, wfs_weights=None,
+                                  n_slopes_per_wfs=None, slope_units=None,
+                                  pupil_modes=None, plate_scale_coeff=None,
                                   plate_scale_tilts=None,
                                   dtype=np.float32, verbose=False):
     """
     Pseudo-inverse LO reconstructor that only reconstructs the modes the
-    active NGSs of a 3-NGS system can see (tip-tilt with 1 NGS, tip-tilt +
-    cylinder with 2, all the modes with 3).
+    active NGSs of a 3-NGS system can see.
 
-    Each NGS WFS gives one tilt (2 slopes). A plate-scale mode k gives, on the
-    NGS at field position p, the tilt t0_k + G_k p (G_k: 2x2, it includes the
-    DM altitude and the slope axes of the WFS). With the active NGSs:
+    Modes (the IM columns): tip-tilt, the 3 plate-scale modes (focus and
+    astigmatisms of an altitude DM) and, optionally, the 3 pupil modes
+    (focus and astigmatisms of the pupil DM).
 
-    - 3 NGSs: all the modes.
-    - 2 NGSs: tip-tilt + the cylinder whose curvature is along the line
-      joining the two stars (the plate scale that changes their distance).
-      The cylinder is the combination c of the plate-scale modes with
-      sum_k c_k G_k u_perp = 0, u_perp being perpendicular to that line.
-      The other plate-scale combinations are set to zero: the curvature
-      perpendicular to the line is not seen, and the saddle along the line
-      moves the stars like a rotation of the field.
-    - 1 NGS: tip-tilt only, plate scale set to zero.
+    Without pupil modes each WFS must have 1 subaperture (2 slopes), a pupil
+    focus/astigmatism gives no tilt and the columns are used as they are.
+    With pupil modes (some WFSs with more subapertures, e.g. a 2x2 SH, see
+    the focus/astigmatisms of the pupil) the columns are those of the
+    physical modes, T being the change of basis:
 
-    With B the selected modes (columns of the identity, or c on the
-    plate-scale modes) and W the diagonal of the NGS weights (w_i on the 2
-    slopes of NGS i), the weighted least squares
-    min sum_i w_i |s_i - A_i B y|^2 give R = B pinv(W^1/2 A_active B) W^1/2.
-    Only the weight ratios matter; with 1 active NGS the system is square
-    and the weights have no effect. G_k is fitted from the tilts of the
-    plate-scale modes on the 3 NGSs (not aligned), so the cylinder does not
-    depend on the normalization of the modes. These tilts must be in one
-    frame for the 3 NGSs (plate_scale_tilts, e.g. from a reference WFS
-    without rotation, see ParamsManager.compute_reference_tilts); by default
-    the plate-scale columns of the IM are used, which is right only if the 3
-    WFSs have the same slope axes. R always uses the IM itself.
+    - pupil mode k: total on-axis focus/astigmatism, a_pup,k (pupil DM);
+    - plate-scale mode k: the true plate scale, without on-axis
+      focus/astigmatism, a_ps,k - c_k a_pup,k (plate-scale DM mode minus c_k
+      times the pupil DM mode, see compute_plate_scale_coeff).
+
+    Being quadratic, a true plate-scale mode has no curvature on any NGS
+    footprint: it gives only tilts t0_k + G_k p (p: field position), while
+    the curvature seen by a WFS with more subapertures is that of the pupil
+    modes only. The modes kept with the active NGSs are:
+
+    - tip-tilt: always;
+    - plate scale: all with 3 NGSs; with 2 NGSs only the cylinder whose
+      curvature is along the line joining the two stars (the combination c
+      with sum_k c_k G_k u_perp = 0, u_perp perpendicular to that line: the
+      curvature perpendicular to the line is not seen and the saddle along
+      the line moves the stars like a field rotation); none with 1 NGS;
+    - pupil modes: all if an active WFS has more than one subaperture,
+      none otherwise.
+
+    The other modes are set to zero. With B the kept modes (columns of the
+    identity, or c on the plate-scale modes) and W the diagonal of the slope
+    weights, the weighted least squares give
+
+        R = B pinv(W^1/2 A_active T B) W^1/2.
+
+    R gives the physical coefficients (rows in the order of the IM columns):
+    the plate-scale rows are the true plate-scale commands, the pupil rows
+    the total on-axis focus/astigmatism.
+
+    Slope weights: wfs_weights[i] on every slope (normalized slope units) of
+    WFS i, chosen by the user (default 1: plain pseudo-inverse); only their
+    ratios matter. This is not an MMSE: no noise model is applied (e.g. a
+    WFS with more subapertures or another field of view is not re-weighted).
+
+    G_k is fitted from the tilts (mean of the slopes of each WFS, times
+    slope_units) of the plate-scale modes on the 3 NGSs (not aligned), so
+    the cylinder does not depend on the normalization of the modes. These
+    tilts must be in one frame for the 3 NGSs: plate_scale_tilts (e.g. from
+    reference WFSs without rotation, see
+    ParamsManager.compute_reference_tilts); by default the true plate-scale
+    columns of the IM, which is right only if the 3 WFSs have the same slope
+    axes. R always uses the IM itself.
 
     Args:
         interaction_matrix (numpy.ndarray): IM of all the NGS WFSs
-            (n_wfs*2, n_modes), one block of 2 slopes per WFS.
+            (n_slopes_total, n_modes), WFS blocks in the order of
+            star_positions, each block all the x then all the y slopes.
         star_positions (array-like): (n_wfs, 2) field positions x, y of the
-            NGSs, in the order of the IM blocks (any unit).
+            NGSs (any unit).
         tt_modes (list of int): the 2 tip-tilt columns of the IM.
         plate_scale_modes (list of int): the 3 plate-scale columns of the IM.
         active_wfs_mask (list of bool, optional): active NGSs (default: all).
-        wfs_weights (list of float, optional): one weight > 0 per NGS,
-            proportional to 1/noise variance (default: all 1).
-        plate_scale_tilts (numpy.ndarray, optional): (n_wfs*2, 3) tilts of the
-            plate-scale modes on the NGSs in one frame, used only to define
-            the cylinder (default: the plate-scale columns of the IM).
+        wfs_weights (list of float, optional): one weight > 0 per NGS, on each
+            of its slopes (default: all 1).
+        n_slopes_per_wfs (list of int, optional): slopes of each WFS
+            (default: 2 each).
+        slope_units (list of float, optional): arcsec per slope unit of each
+            WFS, used only to compare the tilts of the NGSs in the cylinder
+            fit (default: all 1).
+        pupil_modes (list of int, optional): the 3 pupil columns of the IM,
+            paired with plate_scale_modes (default: none).
+        plate_scale_coeff (array-like, optional): the 3 c_k (needed with
+            pupil_modes).
+        plate_scale_tilts (numpy.ndarray, optional): (n_slopes_total, 3)
+            slopes of the true plate-scale modes (with pupil_modes:
+            a_ps,k - c_k a_pup,k) on the NGSs in one frame, used only to
+            define the cylinder (default: from the IM).
         dtype (data-type, optional): dtype of the returned reconstructor.
         verbose (bool, optional): print the modes reconstructed.
 
     Returns:
-        numpy.ndarray: reconstructor (n_modes, n_wfs*2), with zero columns
-        for the inactive WFSs.
+        numpy.ndarray: reconstructor (n_modes, n_slopes_total), with zero
+        columns for the inactive WFSs.
     """
     A = np.asarray(cpuArray(interaction_matrix), dtype=np.float64)
     pos = np.asarray(star_positions, dtype=np.float64)
@@ -1719,18 +1811,38 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
     n_modes = A.shape[1]
     tt_modes = [int(m) for m in tt_modes]
     plate_scale_modes = [int(m) for m in plate_scale_modes]
+    pupil_modes = [] if pupil_modes is None else [int(m) for m in pupil_modes]
 
     if n_wfs != 3:
         raise ValueError(f"pinv_lo is defined for 3 NGSs, got {n_wfs}")
-    if A.shape[0] != 2 * n_wfs:
-        raise ValueError(f"pinv_lo needs 2 slopes per WFS: the IM has {A.shape[0]} rows"
-                         f" for {n_wfs} WFSs")
-    if len(tt_modes) != 2 or len(plate_scale_modes) != 3:
-        raise ValueError(f"pinv_lo needs 2 tt_modes and 3 plate_scale_modes, got"
-                         f" {tt_modes} and {plate_scale_modes}")
-    if sorted(tt_modes + plate_scale_modes) != list(range(n_modes)):
-        raise ValueError(f"tt_modes {tt_modes} and plate_scale_modes {plate_scale_modes}"
-                         f" must cover each of the {n_modes} IM columns once")
+    if n_slopes_per_wfs is None:
+        n_slopes_per_wfs = [2] * n_wfs
+    n_slopes = np.asarray(n_slopes_per_wfs, dtype=int)
+    if n_slopes.shape != (n_wfs,) or np.any(n_slopes < 2) or np.any(n_slopes % 2):
+        raise ValueError(f"n_slopes_per_wfs {n_slopes_per_wfs} must be {n_wfs} even"
+                         f" values >= 2")
+    if A.shape[0] != n_slopes.sum():
+        raise ValueError(f"the IM has {A.shape[0]} rows, n_slopes_per_wfs"
+                         f" {list(n_slopes)} sum to {n_slopes.sum()}")
+    if slope_units is None:
+        slope_units = [1.0] * n_wfs
+    units = np.asarray(slope_units, dtype=np.float64)
+    if units.shape != (n_wfs,) or np.any(units <= 0):
+        raise ValueError(f"slope_units {slope_units} must be {n_wfs} values > 0")
+    if len(tt_modes) != 2 or len(plate_scale_modes) != 3 or len(pupil_modes) not in (0, 3):
+        raise ValueError(f"pinv_lo needs 2 tt_modes, 3 plate_scale_modes and 0 or 3"
+                         f" pupil_modes, got {tt_modes}, {plate_scale_modes} and"
+                         f" {pupil_modes}")
+    if sorted(tt_modes + plate_scale_modes + pupil_modes) != list(range(n_modes)):
+        raise ValueError(f"tt_modes {tt_modes}, plate_scale_modes {plate_scale_modes} and"
+                         f" pupil_modes {pupil_modes} must cover each of the {n_modes} IM"
+                         f" columns once")
+    if not pupil_modes and np.any(n_slopes > 2):
+        raise ValueError(f"WFSs with more than one subaperture (n_slopes_per_wfs"
+                         f" {list(n_slopes)}) see the pupil focus/astigmatisms: set"
+                         f" pupil_modes, or they are taken as plate scale")
+    if pupil_modes and plate_scale_coeff is None:
+        raise ValueError("pinv_lo with pupil_modes needs plate_scale_coeff")
     if active_wfs_mask is None:
         active_wfs_mask = [True] * n_wfs
     active = np.flatnonzero(np.asarray(active_wfs_mask, dtype=bool))
@@ -1743,9 +1855,23 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
         raise ValueError(f"wfs_weights {wfs_weights} must be {n_wfs} values > 0"
                          f" (exclude a NGS with active_wfs_mask)")
 
+    # T: physical modes -> DM modes (x_DM = T y), so that the column of the
+    # true plate-scale mode k in A T is a_ps,k - c_k a_pup,k
+    T = np.eye(n_modes)
+    if pupil_modes:
+        coeff = np.asarray(plate_scale_coeff, dtype=np.float64)
+        if coeff.shape != (3,):
+            raise ValueError(f"plate_scale_coeff must have 3 values, got {plate_scale_coeff}")
+        T[pupil_modes, plate_scale_modes] = -coeff
+
+    offsets = np.concatenate([[0], np.cumsum(n_slopes)])
+    wfs_rows = [np.arange(offsets[i], offsets[i + 1]) for i in range(n_wfs)]
+
+    columns = list(tt_modes)
+    kept = ["tip-tilt"]
     if len(active) == 3:
-        B = np.eye(n_modes)
-        kept = "tip-tilt + plate scale"
+        B_ps = np.eye(3)
+        kept.append("plate scale")
     elif len(active) == 2:
         # Fit tilt_i = t0_k + G_k p_i of each plate-scale mode on all the NGSs:
         # unknowns [t0x, t0y, G_xx, G_xy, G_yx, G_yy], two rows per NGS
@@ -1758,12 +1884,18 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
             raise ValueError("pinv_lo with 2 active NGSs needs the 3 NGSs not aligned"
                              " to define the cylinder")
         if plate_scale_tilts is None:
-            tilts = A[:, plate_scale_modes]
+            ref_ps = (A @ T)[:, plate_scale_modes]                   # (n_slopes_total, 3)
         else:
-            tilts = np.asarray(cpuArray(plate_scale_tilts), dtype=np.float64)
-            if tilts.shape != (2 * n_wfs, 3):
-                raise ValueError(f"plate_scale_tilts must be ({2 * n_wfs}, 3), got"
-                                 f" {tilts.shape}")
+            ref_ps = np.asarray(cpuArray(plate_scale_tilts), dtype=np.float64)
+            if ref_ps.shape != (A.shape[0], 3):
+                raise ValueError(f"plate_scale_tilts must be ({A.shape[0]}, 3), got"
+                                 f" {ref_ps.shape}")
+        # tilt of each WFS (arcsec): mean of its x and of its y slopes
+        tilts = np.zeros((2 * n_wfs, 3))
+        for i, r in enumerate(wfs_rows):
+            half = len(r) // 2
+            tilts[2 * i] = ref_ps[r[:half]].mean(axis=0) * units[i]
+            tilts[2 * i + 1] = ref_ps[r[half:]].mean(axis=0) * units[i]
         coeffs = np.linalg.lstsq(design, tilts, rcond=None)[0]                   # (6, 3)
         G = coeffs[2:].T.reshape(3, 2, 2)                                        # (k, 2, 2)
 
@@ -1775,19 +1907,26 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
         if s[1] <= 1e-6 * s[0]:
             raise ValueError("pinv_lo: the plate-scale modes do not define a single"
                              " cylinder for this pair of NGSs")
-        B = np.zeros((n_modes, 3))
-        B[tt_modes, [0, 1]] = 1
-        B[plate_scale_modes, 2] = vt[-1]
-        kept = "tip-tilt + cylinder"
+        B_ps = vt[-1][:, None]
+        kept.append("cylinder")
     else:
-        B = np.zeros((n_modes, 2))
-        B[tt_modes, [0, 1]] = 1
-        kept = "tip-tilt"
+        B_ps = np.zeros((3, 0))
+    see_pupil = bool(pupil_modes) and bool(np.any(n_slopes[active] > 2))
+    if see_pupil:
+        kept.append("pupil focus/astigmatisms")
 
-    rows = np.concatenate([[2 * i, 2 * i + 1] for i in active])
-    sqrt_w = np.sqrt(np.repeat(weights[active], 2))[:, None]    # W^1/2, (n_rows, 1)
-    A_red = sqrt_w * (A[rows] @ B)
-    R = np.zeros((n_modes, 2 * n_wfs))
+    n_kept = 2 + B_ps.shape[1] + (3 if see_pupil else 0)
+    B = np.zeros((n_modes, n_kept))
+    B[tt_modes, [0, 1]] = 1
+    B[plate_scale_modes, 2:2 + B_ps.shape[1]] = B_ps
+    if see_pupil:
+        B[pupil_modes, n_kept - 3 + np.arange(3)] = 1
+
+    rows = np.concatenate([wfs_rows[i] for i in active])
+    sqrt_w = np.sqrt(np.concatenate([np.full(n_slopes[i], weights[i])
+                                     for i in active]))[:, None]   # W^1/2, (n_rows, 1)
+    A_red = sqrt_w * (A[rows] @ T @ B)
+    R = np.zeros((n_modes, A.shape[0]))
     R[:, rows] = (B @ np.linalg.pinv(A_red, rcond=max(A_red.shape) * np.finfo(np.float64).eps)) \
         * sqrt_w.T
 
@@ -1798,7 +1937,7 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
                       f" (weighted) interaction matrix {cond:.2e}: large noise"
                       f" propagation")
     if verbose:
-        print(f"  pinv_lo: active NGSs {list(active)}: {kept}"
+        print(f"  pinv_lo: active NGSs {list(active)}: {' + '.join(kept)}"
               f" (condition number {cond:.2e})")
 
     return R.astype(dtype)
@@ -3241,6 +3380,7 @@ __all__ = [
     'compute_layer_weights_from_turbulence',
     'compute_mmse_reconstructor',
     'compute_pinv_lo_reconstructor',
+    'compute_plate_scale_coeff',
     'invert_spd',
     'update_component_calibration_metadata',
     'compute_influence_functions_and_modalbases',
