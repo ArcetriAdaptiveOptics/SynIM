@@ -1950,6 +1950,166 @@ def compute_pinv_lo_reconstructor(interaction_matrix, star_positions,
     return R.astype(dtype)
 
 
+def _check_lo_columns(n_modes, tt_modes, plate_scale_modes, pupil_modes):
+    """The 2 tip-tilt, 3 plate-scale and 0 or 3 pupil columns cover the n_modes
+    IM columns once."""
+    if len(tt_modes) != 2 or len(plate_scale_modes) != 3 or len(pupil_modes) not in (0, 3):
+        raise ValueError(f"the LO model needs 2 tt_modes, 3 plate_scale_modes and 0 or 3"
+                         f" pupil_modes, got {tt_modes}, {plate_scale_modes} and"
+                         f" {pupil_modes}")
+    if sorted(list(tt_modes) + list(plate_scale_modes) + list(pupil_modes)) \
+            != list(range(n_modes)):
+        raise ValueError(f"tt_modes {tt_modes}, plate_scale_modes {plate_scale_modes} and"
+                         f" pupil_modes {pupil_modes} must cover each of the {n_modes}"
+                         f" interaction-matrix columns once")
+
+
+def assemble_lo_prior(n_modes, tt_modes, plate_scale_modes, C_tq,
+                      C_layers, layer_weights, layer_heights, layer_diameters,
+                      ps_height, ps_diameter, pupil_modes=None, plate_scale_coeff=None):
+    """
+    Prior covariance of the LO modes for the MMSE LO reconstructor (see
+    compute_mmse_lo_reconstructor), in the physical basis y of pinv_lo
+    (tip-tilt, true plate scale, pupil focus/astigmatisms), columns of the IM.
+
+    - Tip-tilt t and pupil modes q: covariance of the pupil-DM modes with the
+      total r0 (they depend on the integral of Cn2 only): C_tq.
+    - True plate scale p: a quadratic mode of amplitude a_l of the layer l
+      (height h_l, meta-pupil D_l) gives, in the direction theta, a tilt linear
+      in theta equal to that of p = a_l (h_l/h_ps) (D_ps/D_l)^2, so
+          C_pp = sum_l w_l (h_l/h_ps)^2 (D_ps/D_l)^4 C_l
+      with C_l the covariance (total r0) of the plate-scale DM mode shapes on a
+      disc of diameter D_l and w_l the Cn2 fraction of the layer: the weight is
+      the moment of Cn2 h^2, with the meta-pupils and L0 of the layers.
+    - Pupil-plate scale: the same a_l gives the on-axis pupil mode
+      q_k = c_k (D_ps/D_l)^2 a_l,k (c_k: plate-scale coefficient, the pupil-DM
+      coefficient of the plate-scale DM mode k), so
+          C_qp[k, j] = sum_l w_l (h_l/h_ps) (D_ps/D_l)^4 c_k C_l[k, j]
+    - Tip-tilt-plate scale: 0 (tilts are odd, focus/astigmatisms even, the
+      footprints concentric).
+
+    Parameters
+    ----------
+    n_modes : int
+        Columns of the IM (= len(tt_modes + plate_scale_modes + pupil_modes)).
+    tt_modes, plate_scale_modes : list of int
+        IM columns of the 2 tip-tilt and 3 plate-scale modes.
+    C_tq : ndarray
+        (2 + n_pupil, 2 + n_pupil) covariance [nm^2] of the pupil-DM modes
+        tt_modes + pupil_modes (in this order), total r0.
+    C_layers : list of ndarray
+        (3, 3) covariance [nm^2] per layer of the plate-scale mode shapes on a
+        disc of the layer meta-pupil diameter, total r0.
+    layer_weights, layer_heights, layer_diameters : array-like
+        Cn2 fraction, height [m] and meta-pupil diameter [m] per layer.
+    ps_height, ps_diameter : float
+        Height [m] and meta-pupil diameter [m] of the plate-scale DM.
+    pupil_modes : list of int, optional
+        IM columns of the 3 pupil modes.
+    plate_scale_coeff : array-like, optional
+        c_k, needed with pupil_modes (see compute_plate_scale_coeff).
+
+    Returns
+    -------
+    ndarray
+        (n_modes, n_modes) prior covariance [nm^2], positive definite.
+    """
+    tt_modes = [int(m) for m in tt_modes]
+    plate_scale_modes = [int(m) for m in plate_scale_modes]
+    pupil_modes = [] if pupil_modes is None else [int(m) for m in pupil_modes]
+    tq = tt_modes + pupil_modes
+    C_tq = np.asarray(C_tq, dtype=np.float64)
+    if C_tq.shape != (len(tq), len(tq)):
+        raise ValueError(f"C_tq must be {len(tq)}x{len(tq)}, got {C_tq.shape}")
+    if pupil_modes and plate_scale_coeff is None:
+        raise ValueError("assemble_lo_prior with pupil_modes needs plate_scale_coeff")
+    _check_lo_columns(n_modes, tt_modes, plate_scale_modes, pupil_modes)
+    if ps_height <= 0:
+        raise ValueError(f"the plate-scale DM must be in altitude, height {ps_height} m")
+    if len(C_layers) == 0:
+        raise ValueError("LO prior: no layer with Cn2 above the ground, no plate-scale"
+                         " turbulence")
+
+    w = np.asarray(layer_weights, dtype=np.float64)
+    lever = np.asarray(layer_heights, dtype=np.float64) / ps_height       # h_l / h_ps
+    scale = (ps_diameter / np.asarray(layer_diameters, dtype=np.float64)) ** 4
+    C_l = np.asarray(C_layers, dtype=np.float64)                         # (n_layers, 3, 3)
+    C_pp = np.sum((w * lever ** 2 * scale)[:, None, None] * C_l, axis=0)
+
+    C = np.zeros((n_modes, n_modes))
+    C[np.ix_(tq, tq)] = C_tq
+    C[np.ix_(plate_scale_modes, plate_scale_modes)] = C_pp
+    if pupil_modes:
+        c = np.asarray(plate_scale_coeff, dtype=np.float64)
+        C_qp = c[:, None] * np.sum((w * lever * scale)[:, None, None] * C_l, axis=0)
+        C[np.ix_(pupil_modes, plate_scale_modes)] = C_qp
+        C[np.ix_(plate_scale_modes, pupil_modes)] = C_qp.T
+
+    # relative threshold: a zero block gives eigenvalues of rounding size
+    # (+-eps * max eigenvalue), whose sign depends on the LAPACK build
+    eig = np.linalg.eigvalsh(C)
+    if eig[0] <= n_modes * np.finfo(np.float64).eps * eig[-1]:
+        raise ValueError(f"LO prior not positive definite (eigenvalues {eig}): a mode"
+                         f" without turbulence (e.g. no Cn2 above the ground for the"
+                         f" plate scale)?")
+    return C
+
+
+def compute_mmse_lo_reconstructor(interaction_matrix, C_x, C_noise_inv,
+                                  tt_modes, plate_scale_modes, pupil_modes=None,
+                                  plate_scale_coeff=None, dtype=np.float32):
+    """
+    MMSE reconstructor of the LO modes in the physical basis y of pinv_lo:
+
+        R = (M^T Cn^-1 M + Cx^-1)^-1 M^T Cn^-1,   M = A T
+
+    with T the change of basis of pinv_lo (x_DM = T y: the column of the true
+    plate-scale mode k is a_ps,k - c_k a_pup,k) and Cx the prior of
+    assemble_lo_prior. Unlike pinv_lo there is no reduction of the modes with
+    the active NGSs: the prior regularizes the modes they do not see.
+
+    Parameters
+    ----------
+    interaction_matrix : ndarray
+        (n_slopes, n_modes) IM of the active slopes, columns DM modes.
+    C_x : ndarray
+        (n_modes, n_modes) prior covariance [nm^2] (assemble_lo_prior).
+    C_noise_inv : ndarray
+        (n_slopes, n_slopes) inverse noise covariance of the active slopes.
+    tt_modes, plate_scale_modes, pupil_modes, plate_scale_coeff
+        As in compute_pinv_lo_reconstructor.
+    dtype : data-type
+        Output data type (the computation is in float64).
+
+    Returns
+    -------
+    ndarray
+        (n_modes, n_slopes) reconstructor, rows in the physical basis.
+    """
+    A = cpuArray(interaction_matrix).astype(np.float64)
+    n_slopes, n_modes = A.shape
+    pupil_modes = [] if pupil_modes is None else [int(m) for m in pupil_modes]
+    _check_lo_columns(n_modes, [int(m) for m in tt_modes],
+                      [int(m) for m in plate_scale_modes], pupil_modes)
+    C_x = np.asarray(C_x, dtype=np.float64)
+    Cn_inv = cpuArray(C_noise_inv).astype(np.float64)
+    if C_x.shape != (n_modes, n_modes) or Cn_inv.shape != (n_slopes, n_slopes):
+        raise ValueError(f"C_x {C_x.shape} and C_noise_inv {Cn_inv.shape} must be"
+                         f" ({n_modes}, {n_modes}) and ({n_slopes}, {n_slopes})")
+    if not np.all(np.isfinite(Cn_inv)):
+        raise ValueError("C_noise_inv is not finite: a zero noise variance?")
+    T = np.eye(n_modes)
+    if pupil_modes:
+        coeff = np.asarray(plate_scale_coeff, dtype=np.float64)
+        if coeff.shape != (3,):
+            raise ValueError(f"plate_scale_coeff must have 3 values, got {plate_scale_coeff}")
+        T[list(pupil_modes), list(plate_scale_modes)] = -coeff
+    M = A @ T                                                   # (n_slopes, n_modes)
+    MtCn = M.T @ Cn_inv                                         # (n_modes, n_slopes)
+    H = MtCn @ M + np.linalg.inv(C_x)
+    return np.linalg.solve(H, MtCn).astype(dtype)
+
+
 def compute_mmse_reconstructor(interaction_matrix, C_atm,
                               noise_variance=None, C_noise=None,
                               cinverse=False, xp=np, dtype=np.float32,
@@ -3387,6 +3547,8 @@ __all__ = [
     'compute_layer_weights_from_turbulence',
     'compute_mmse_reconstructor',
     'compute_pinv_lo_reconstructor',
+    'assemble_lo_prior',
+    'compute_mmse_lo_reconstructor',
     'compute_plate_scale_coeff',
     'invert_spd',
     'update_component_calibration_metadata',

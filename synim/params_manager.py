@@ -102,14 +102,35 @@ RECONSTRUCTOR_METHODS = ('mmse', 'pinv', 'pinv_lo')
 def _check_recon_method_keys(wfs_type, params):
     """
     Check that the keys of a 'reconstruction' sub-section are used by its
-    reconstructor_method: a key without effect would be misleading, so it is
-    an error (MMSE noise keys with pinv/pinv_lo, mode lists and NGS weights
-    without pinv_lo).
+    reconstructor_method and lo_tt_plate_scale: a key without effect would be
+    misleading, so it is an error (MMSE noise keys with pinv/pinv_lo, mode
+    lists without the LO model, NGS weights without pinv).
+    'pinv_lo' is a deprecated alias of 'pinv' with lo_tt_plate_scale: true.
     """
     method = params['reconstructor_method']
     if method is not None and method not in RECONSTRUCTOR_METHODS:
         raise ValueError(f"reconstruction.{wfs_type}.reconstructor_method must be one of"
                          f" {RECONSTRUCTOR_METHODS}, got '{method}'")
+    lo_flag = params.get('lo_tt_plate_scale', False)
+    if not isinstance(lo_flag, bool):
+        raise ValueError(f"reconstruction.{wfs_type}.lo_tt_plate_scale must be true or"
+                         f" false, got {lo_flag!r}")
+    if method == 'pinv_lo':
+        warnings.warn(f"reconstruction.{wfs_type}.reconstructor_method 'pinv_lo' is"
+                      f" deprecated: use 'pinv' with lo_tt_plate_scale: true",
+                      DeprecationWarning)
+    lo = lo_flag or method == 'pinv_lo'
+    if lo:
+        if params['tt_modes'] is None or params['plate_scale_modes'] is None:
+            raise ValueError(f"reconstruction.{wfs_type}: the LO model (lo_tt_plate_scale"
+                             f" or 'pinv_lo') needs tt_modes and plate_scale_modes")
+        if method in (None, 'mmse') and params['n_low_modes_zero_filt'] != 0:
+            raise ValueError(f"reconstruction.{wfs_type}.n_low_modes_zero_filt has no"
+                             f" effect with lo_tt_plate_scale: remove it")
+    if params.get('wfs_weights') is not None and not (lo and method in ('pinv', 'pinv_lo')):
+        raise ValueError(f"reconstruction.{wfs_type}.wfs_weights is used only with"
+                         f" reconstructor_method 'pinv' and lo_tt_plate_scale (with"
+                         f" 'mmse' the weights come from the noise): remove it")
     if method in ('pinv', 'pinv_lo'):
         # (yml key, parsed value, value is neutral)
         mmse_keys = [
@@ -127,15 +148,21 @@ def _check_recon_method_keys(wfs_type, params):
                 raise ValueError(f"reconstruction.{wfs_type}.{key} = {value} has no effect"
                                  f" with reconstructor_method '{method}' (MMSE only):"
                                  f" remove it")
-    lo_keys = [k for k in ('tt_modes', 'plate_scale_modes', 'pupil_modes', 'wfs_weights')
+    lo_keys = [k for k in ('tt_modes', 'plate_scale_modes', 'pupil_modes')
                if params.get(k) is not None]
-    if method == 'pinv_lo' and (params['tt_modes'] is None
-                                or params['plate_scale_modes'] is None):
-        raise ValueError(f"reconstruction.{wfs_type}: reconstructor_method 'pinv_lo' needs"
-                         f" tt_modes and plate_scale_modes")
-    if method != 'pinv_lo' and lo_keys:
+    if not lo and lo_keys:
         raise ValueError(f"reconstruction.{wfs_type}.{lo_keys} are used only with"
-                         f" reconstructor_method 'pinv_lo': remove them")
+                         f" lo_tt_plate_scale: true: remove them")
+
+
+def _effective_method(method, lo_tt_plate_scale):
+    """
+    Internal method name: 'mmse', 'pinv', 'pinv_lo' (pinv with the LO model)
+    or 'mmse_lo' (MMSE with the LO model).
+    """
+    if not lo_tt_plate_scale or method == 'pinv_lo':
+        return method
+    return {'pinv': 'pinv_lo', 'mmse': 'mmse_lo'}[method]
 
 
 def _resolve_reconstructor_method(arg_method, yml_method, wfs_type):
@@ -384,7 +411,7 @@ class ParamsManager:
         # Try YAML format first (reconstruction section)
         if 'reconstruction' in self.params:
             recon_section = self.params['reconstruction']
-            top_level = [k for k in ('reconstructor_method', 'tt_modes',
+            top_level = [k for k in ('reconstructor_method', 'lo_tt_plate_scale', 'tt_modes',
                                      'plate_scale_modes', 'pupil_modes', 'wfs_weights')
                          if k in recon_section]
             if top_level:
@@ -430,6 +457,7 @@ class ParamsManager:
                         'tGparameter':      float(sub.get('tGparameter', 0.0)),
                         'n_low_modes_zero_filt': int(sub.get('n_low_modes_zero_filt', 0)),
                         'reconstructor_method': sub.get('reconstructor_method', None),
+                        'lo_tt_plate_scale': sub.get('lo_tt_plate_scale', False),
                         'tt_modes': sub.get('tt_modes', None),
                         'plate_scale_modes': sub.get('plate_scale_modes', None),
                         'pupil_modes': sub.get('pupil_modes', None),
@@ -2597,15 +2625,20 @@ class ParamsManager:
                 must be None or the same; 'pinv_lo' must be set in the yml.
                 'mmse': Minimum Mean Square Error using atmospheric and noise covariances
                 'pinv': Simple pseudo-inverse of interaction matrix (useful for NGS with few modes)
-                'pinv_lo': pseudo-inverse of the modes the active NGSs see (tip-tilt with
-                1 NGS, tip-tilt + cylinder with 2, all with >= 3), see
-                compute_pinv_lo_reconstructor; tt_modes, plate_scale_modes and
-                (optional) pupil_modes and wfs_weights from the yml; with
-                pupil_modes the result is split in the tip-tilt + plate-scale
-                reconstructor and the pupil one (file name + '_pupil'); the
-                cylinder (2 active NGSs) is
-                defined by the tilts of reference WFSs without rotation, see
-                compute_reference_tilts
+                'pinv_lo': deprecated alias of 'pinv' with lo_tt_plate_scale.
+                With reconstruction.<wfs_type>.lo_tt_plate_scale: true (component_type
+                'dm', tt_modes, plate_scale_modes, optional pupil_modes in the yml) the
+                rows are tip-tilt + true plate scale (+ pupil focus/astigmatisms, split
+                to a second reconstructor, file name + '_pupil'):
+                - with 'pinv': pseudo-inverse of the modes the active NGSs see
+                  (tip-tilt with 1 NGS, tip-tilt + cylinder with 2, all with >= 3),
+                  optional wfs_weights, see compute_pinv_lo_reconstructor; the
+                  cylinder (2 active NGSs) is defined by the tilts of reference WFSs
+                  without rotation, see compute_reference_tilts;
+                - with 'mmse': MMSE with the LO prior of compute_lo_prior (no mode
+                  reduction: the prior regularizes what the active NGSs do not
+                  see) and the noise of sigma2inNm2, see
+                  compute_mmse_lo_reconstructor.
             output_dir (str, optional): Directory for saving results
             save (bool): Whether to save the reconstructor
             overwrite (bool): Whether to overwrite existing files
@@ -2655,10 +2688,11 @@ class ParamsManager:
                 - 'component_indices': Component indices
                 - 'n_slopes_per_wfs': Number of slopes per WFS
                 - 'rec_filename': Filename if saved
-                - 'reconstructor_pupil': pinv_lo with pupil_modes: the pupil rows
+                - 'reconstructor_pupil': LO model with pupil_modes: the pupil rows
                   (on-axis focus, astigmatisms), else None
                 - 'rec_pupil_path': path of the saved pupil reconstructor, else None
-                - 'reconstructor_method': Method used ('mmse', 'pinv' or 'pinv_lo')
+                - 'reconstructor_method': Method used ('mmse', 'pinv', 'pinv_lo' or
+                  'mmse_lo'; the last two with lo_tt_plate_scale)
                 - 'skipped': True if the file existed and skip_existing was set
         """
         verbose_flag = self.verbose if verbose is None else verbose
@@ -2669,10 +2703,15 @@ class ParamsManager:
             reconstructor_method,
             self._get_recon_params(wfs_type).get('reconstructor_method'),
             wfs_type)
-        if reconstructor_method == 'pinv_lo' and component_type != 'dm':
+        # 'pinv_lo' / 'mmse_lo': pinv / MMSE with the LO model (lo_tt_plate_scale)
+        reconstructor_method = _effective_method(
+            reconstructor_method,
+            self._get_recon_params(wfs_type).get('lo_tt_plate_scale', False))
+        lo_model = reconstructor_method in ('pinv_lo', 'mmse_lo')
+        if lo_model and component_type != 'dm':
             # on layers the LO modes would need a projection on the DMs, which
-            # pinv_lo does not have
-            raise ValueError(f"reconstructor_method 'pinv_lo' needs component_type 'dm',"
+            # the LO model does not have
+            raise ValueError(f"lo_tt_plate_scale needs component_type 'dm',"
                              f" got '{component_type}'")
 
         if skip_existing and save and not overwrite:
@@ -2683,8 +2722,7 @@ class ParamsManager:
                 noise_variance, C_noise, active_wfs_mask)
             rec_path = os.path.join(output_dir, rec_filename)
             rec_pupil_path = None
-            if reconstructor_method == 'pinv_lo' and \
-                    self._get_recon_params(wfs_type).get('pupil_modes') is not None:
+            if lo_model and self._get_recon_params(wfs_type).get('pupil_modes') is not None:
                 rec_pupil_path = os.path.join(output_dir, _pupil_filename(rec_filename))
             if os.path.exists(rec_path) and \
                     (rec_pupil_path is None or os.path.exists(rec_pupil_path)):
@@ -2815,6 +2853,35 @@ class ParamsManager:
             if mmse_on_device and im_for_recon is not im_full:
                 # the MMSE uses the reduced matrix: the full one waits on the host
                 im_full = cpuArray(im_full)
+        elif reconstructor_method == 'mmse_lo':
+            if verbose_flag:
+                print(f"STEP 2: LO prior covariance (tip-tilt, plate scale, pupil modes)")
+                print(f"-" * 70)
+            recon_params = self._get_recon_params(wfs_type)
+            # as pinv_lo: a WFS with more than one subaperture sees the pupil modes,
+            # which without pupil_modes would be taken as plate scale
+            n_slopes_list = [0 if p['idx_valid_sa'] is None else 2 * len(p['idx_valid_sa'])
+                             for p in (self.get_wfs_params(wfs_type, int(wfs['index']),
+                                                           xp_local=np)
+                                       for wfs in self.wfs_list if wfs_type in wfs['name'])]
+            if recon_params.get('pupil_modes') is None and max(n_slopes_list) > 2:
+                raise ValueError(f"WFS slopes {n_slopes_list}: a WFS with more than one"
+                                 f" subaperture sees the pupil focus/astigmatisms, set"
+                                 f" reconstruction.{wfs_type}.pupil_modes")
+            if recon_params.get('pupil_modes') is not None and max(n_slopes_list) <= 2:
+                warnings.warn(f"reconstruction.{wfs_type}.pupil_modes: all the WFSs have"
+                              f" one subaperture, the pupil modes are not seen (their"
+                              f" rows are the prior regression on the plate scale)")
+            if noise_variance is None and C_noise is None and \
+                    np.any(np.asarray(recon_params['sigma2_in_nm2'], dtype=float) <= 0):
+                raise ValueError(f"MMSE with lo_tt_plate_scale needs"
+                                 f" reconstruction.{wfs_type}.sigma2inNm2 > 0, got"
+                                 f" {recon_params['sigma2_in_nm2']}")
+            C_lo_prior, plate_scale_coeff = self.compute_lo_prior(
+                r0, L0, wfs_type, mode_indices, component_indices, verbose=verbose_flag)
+            # returned and exported (save_inverse_covariances) as the MMSE prior
+            C_atm_full_inv = C_atm_for_mmse = \
+                np.linalg.inv(C_lo_prior).astype(cpu_float_dtype)
         else:
             # For pinv, skip covariance computation
             if verbose_flag:
@@ -2822,7 +2889,7 @@ class ParamsManager:
                 print()
 
         # ==================== STEP 3: Build Noise Covariance (MMSE only) ====================
-        if reconstructor_method == 'mmse':
+        if reconstructor_method in ('mmse', 'mmse_lo'):
             if verbose_flag:
                 print(f"STEP 3: Building Noise Covariance Matrix")
                 print(f"-" * 70)
@@ -2915,7 +2982,8 @@ class ParamsManager:
         if verbose_flag:
             step_title = {'mmse': "MMSE Reconstructor",
                           'pinv': "Pseudo-Inverse Reconstructor",
-                          'pinv_lo': "LO Pseudo-Inverse Reconstructor"}[reconstructor_method]
+                          'pinv_lo': "LO Pseudo-Inverse Reconstructor",
+                          'mmse_lo': "LO MMSE Reconstructor"}[reconstructor_method]
             print(f"STEP 4: Computing {step_title}")
             print(f"-" * 70)
 
@@ -2940,7 +3008,8 @@ class ParamsManager:
 
         section_name = {'mmse': "compute_mmse_reconstructor",
                         'pinv': "compute_pseudoinverse_reconstructor",
-                        'pinv_lo': "compute_pinv_lo_reconstructor"}[reconstructor_method]
+                        'pinv_lo': "compute_pinv_lo_reconstructor",
+                        'mmse_lo': "compute_mmse_lo_reconstructor"}[reconstructor_method]
         self._monitor.start_section(section_name)
 
         if reconstructor_method == 'mmse':
@@ -2971,6 +3040,15 @@ class ParamsManager:
             )
             del im_for_recon
             im_full = cpuArray(im_full)
+        elif reconstructor_method == 'mmse_lo':
+            recon_params = self._get_recon_params(wfs_type)
+            reconstructor_reduced = compute_mmse_lo_reconstructor(
+                im_for_recon, C_lo_prior, C_noise_inv,
+                tt_modes=recon_params['tt_modes'],
+                plate_scale_modes=recon_params['plate_scale_modes'],
+                pupil_modes=recon_params.get('pupil_modes'),
+                plate_scale_coeff=plate_scale_coeff,
+                dtype=cpu_float_dtype)
         elif reconstructor_method == 'pinv_lo':
             recon_params = self._get_recon_params(wfs_type)
             if recon_params.get('tt_modes') is None or recon_params.get('plate_scale_modes') is None:
@@ -3057,16 +3135,16 @@ class ParamsManager:
                                      dtype=reconstructor_active.dtype)
             reconstructor[:, active_rows] = reconstructor_active
 
-        # pinv_lo with pupil modes: the tip-tilt + plate-scale rows (LO loop) and
-        # the pupil rows (on-axis focus/astigmatisms) go to two reconstructors
+        # LO model: rows tip-tilt then plate scale (the order of SPECULA
+        # LinearCombination), whatever the order of the DMs in the IM; with pupil
+        # modes their rows (on-axis focus/astigmatisms) go to a second reconstructor
         reconstructor_pupil = None
-        if reconstructor_method == 'pinv_lo' and \
-                self._get_recon_params(wfs_type).get('pupil_modes') is not None:
+        if lo_model:
             recon_params = self._get_recon_params(wfs_type)
-            lo_rows = sorted(list(recon_params['tt_modes'])
-                             + list(recon_params['plate_scale_modes']))
-            reconstructor_pupil = reconstructor[sorted(recon_params['pupil_modes'])]
-            reconstructor = reconstructor[lo_rows]
+            if recon_params.get('pupil_modes') is not None:
+                reconstructor_pupil = reconstructor[list(recon_params['pupil_modes'])]
+            reconstructor = reconstructor[list(recon_params['tt_modes'])
+                                          + list(recon_params['plate_scale_modes'])]
 
         if verbose_flag:
             print(f"  Reconstructor computed: {reconstructor.shape}")
@@ -3142,6 +3220,157 @@ class ParamsManager:
             'skipped': False,
         }
 
+    def _meta_pupil_diameter(self, component_key, mask_pixels=None):
+        """
+        Meta-pupil diameter [m] of a DM or layer, as in compute_covariance_matrices:
+        generated metadata, else mask pixels x pixel_pitch. Without mask_pixels:
+        npixels with type_str, else the mask size from the header of the
+        influence-function FITS file (the influence functions, several GB for a
+        layer, are not read).
+        """
+        metadata = self._get_component_generated_metadata(component_key)
+        if 'meta_pupil_diameter_m' in metadata:
+            return float(metadata['meta_pupil_diameter_m'])
+        component_params = self.params[component_key]
+        if mask_pixels is None:
+            if 'meta_pupil_pixels' in metadata:
+                mask_pixels = int(metadata['meta_pupil_pixels'])
+            elif 'type_str' in component_params:
+                # as load_influence_functions
+                mask_pixels = int(component_params.get('npixels', self.pixel_pupil))
+            else:
+                ifunc_tag = get_tag_or_object(component_params, 'ifunc',
+                                              full_config=self.params)
+                if ifunc_tag is None:
+                    raise ValueError(f"{component_key}: no ifunc_object to read the"
+                                     f" meta-pupil size from")
+                path = self.cm.filename('ifunc', ifunc_tag)
+                if os.path.splitext(path)[1].lower() != '.fits':
+                    raise ValueError(f"{component_key}: meta-pupil size from {path}: only"
+                                     f" FITS files are read, set generated_metadata"
+                                     f" meta_pupil_pixels")
+                # header only: the mask follows the influence functions (IFunc.save)
+                with fits.open(path, memmap=True) as hdul:
+                    try:
+                        header = hdul['MASK_INF_FUNC'].header
+                    except KeyError:
+                        header = hdul[2].header
+                    mask_pixels = int(header['NAXIS1'])
+        return mask_pixels * self.pixel_pitch
+
+    def compute_lo_prior(self, r0, L0, wfs_type, mode_indices, component_indices,
+                         verbose=False):
+        """
+        Prior covariance [nm^2] of the LO modes (tip-tilt, true plate scale,
+        pupil focus/astigmatisms) for the MMSE LO reconstructor, see
+        assemble_lo_prior. Tip-tilt and pupil modes: covariance of the pupil-DM
+        modes with the total r0. Plate scale: sum over the reconstruction layers
+        (layer<i> of the yml, Cn2 weights as the layer MMSE) of the covariance of
+        the plate-scale DM mode shapes on the layer meta-pupil, weighted by
+        (h_l/h_ps)^2 (D_ps/D_l)^4. Only the few LO modes are used: the
+        covariances take seconds and are not cached.
+
+        The layer meta-pupils must be sized on the field of the system (as the
+        SynIM workflow does): the plate scale of a layer is modelled as a global
+        quadratic over its meta-pupil, whose variance, for D_l >> L0, decreases
+        as D_l^-2, so the weight decreases as D_l^-6; an oversized meta-pupil
+        underestimates the plate-scale prior.
+
+        Args:
+            r0, L0 (float): Fried parameter and outer scale [m]
+            wfs_type (str): WFS type of reconstruction.<wfs_type> (tt_modes,
+                plate_scale_modes, pupil_modes)
+            mode_indices, component_indices: as from assemble_interaction_matrices
+            verbose (bool): print the prior RMS
+
+        Returns:
+            tuple: (prior covariance (n_modes, n_modes), plate-scale coefficients
+            c_k or None without pupil_modes)
+        """
+        recon_params = self._get_recon_params(wfs_type)
+        tt_modes = [int(m) for m in recon_params['tt_modes']]
+        ps_modes = [int(m) for m in recon_params['plate_scale_modes']]
+        pupil_modes = [int(m) for m in (recon_params.get('pupil_modes') or [])]
+        col_map = [(jj, mode) for jj, modes in enumerate(mode_indices) for mode in modes]
+        n_modes = len(col_map)
+        if sorted(tt_modes + ps_modes + pupil_modes) != list(range(n_modes)):
+            raise ValueError(f"tt_modes {tt_modes}, plate_scale_modes {ps_modes} and"
+                             f" pupil_modes {pupil_modes} must cover each of the {n_modes}"
+                             f" columns of the interaction matrix once")
+        tq = [col_map[c] for c in tt_modes + pupil_modes]
+        ps = [col_map[c] for c in ps_modes]
+        if len({jj for jj, _ in tq}) != 1 or len({jj for jj, _ in ps}) != 1 \
+                or tq[0][0] == ps[0][0]:
+            raise ValueError("tt_modes (and pupil_modes) must be on one DM and"
+                             " plate_scale_modes on another one")
+        if [m for _, m in tq] != [0, 1] + ([2, 3, 4] if pupil_modes else []) \
+                or [m for _, m in ps] != [2, 3, 4]:
+            raise ValueError(f"the LO prior needs tip-tilt = modes [0, 1] and pupil and"
+                             f" plate-scale modes = modes [2, 3, 4] of their DMs, got"
+                             f" {[m for _, m in tq]} and {[m for _, m in ps]}")
+        plate_scale_coeff = None
+        if pupil_modes:
+            plate_scale_coeff = self._plate_scale_coeff(
+                mode_indices, component_indices, pupil_modes, ps_modes)
+
+        to_nm2 = (500 / 2 / np.pi) ** 2      # compute_ifs_covmat: rad^2 at 500 nm
+
+        def modes_2d(component_idx, modes):
+            dm = self.get_component_params(component_idx, xp_local=np,
+                                           float_dtype_local=cpu_float_dtype)
+            mask = cpuArray(dm['dm_mask'])
+            arr = cpuArray(dm['dm_array'])                       # (pix, pix, n_modes)
+            return dm, mask, arr[mask > 0][:, modes].T.astype(np.float64)
+
+        pup_idx = component_indices[tq[0][0]]
+        _, pup_mask, pup_modes = modes_2d(pup_idx, [m for _, m in tq])
+        D_pup = self._meta_pupil_diameter(self._resolve_component_key('dm', pup_idx),
+                                          pup_mask.shape[0])
+        C_tq = compute_ifs_covmat(pup_mask, D_pup, pup_modes, r0, L0,
+                                  xp=np, dtype=np.float64) * to_nm2
+
+        ps_idx = component_indices[ps[0][0]]
+        ps_dm, ps_mask, ps_shapes = modes_2d(ps_idx, [2, 3, 4])
+        h_ps = float(ps_dm['dm_height'])
+        D_ps = self._meta_pupil_diameter(self._resolve_component_key('dm', ps_idx),
+                                         ps_mask.shape[0])
+        if h_ps <= 0:
+            raise ValueError(f"the plate-scale DM must be in altitude, height {h_ps} m")
+
+        layers = extract_layer_list(self.params)
+        if not layers:
+            raise ValueError("the LO prior needs the reconstruction layers (layer<i>) of the"
+                             " yml for the Cn2 heights")
+        weights = compute_layer_weights_from_turbulence(
+            self.params, [int(lay['index']) for lay in layers], component_type='layer')
+        heights, diameters, C_layers, used_weights = [], [], [], []
+        for lay, w in zip(layers, weights):
+            if w <= 0 or float(lay['config'].get('height', 0.0)) == 0:
+                # no Cn2, or no lever arm: no plate scale
+                continue
+            D_l = self._meta_pupil_diameter(lay['name'])
+            heights.append(float(lay['config'].get('height', 0.0)))
+            diameters.append(D_l)
+            used_weights.append(w)
+            # plate-scale DM mode shapes on a disc of the layer meta-pupil diameter
+            C_layers.append(compute_ifs_covmat(ps_mask, D_l, ps_shapes, r0, L0,
+                                               xp=np, dtype=np.float64) * to_nm2)
+
+        C_x = assemble_lo_prior(
+            n_modes, tt_modes, ps_modes, C_tq, C_layers, used_weights, heights,
+            diameters, h_ps, D_ps, pupil_modes=pupil_modes,
+            plate_scale_coeff=plate_scale_coeff)
+        if verbose:
+            print(f"  LO prior RMS [nm]: tip-tilt"
+                  f" {np.sqrt(np.diag(C_x)[tt_modes]).round(1)}, plate scale"
+                  f" {np.sqrt(np.diag(C_x)[ps_modes]).round(1)}"
+                  + (f", pupil {np.sqrt(np.diag(C_x)[pupil_modes]).round(1)}"
+                     if pupil_modes else ""))
+            print(f"  layers: heights {heights} m, Cn2 weights"
+                  f" {np.round(used_weights, 3).tolist()}, meta-pupils"
+                  f" {np.round(diameters, 1).tolist()} m")
+        return C_x, plate_scale_coeff
+
     def _plate_scale_coeff(self, mode_indices, component_indices, pupil_modes,
                            plate_scale_modes):
         """
@@ -3190,10 +3419,12 @@ class ParamsManager:
 
         zenith_suffix = self._zenith_suffix(wfs_type)
         slope_suffix = f"_{slope_method}" if slope_method != 'derivatives' else ""
-        method_suffix = {'mmse': "", 'pinv': "_pinv", 'pinv_lo': "_pinvlo"}[reconstructor_method]
+        method_suffix = {'mmse': "", 'pinv': "_pinv", 'pinv_lo': "_pinvlo",
+                         'mmse_lo': "_lo"}[reconstructor_method]
+        if reconstructor_method in ('pinv_lo', 'mmse_lo') and \
+                recon_params.get('pupil_modes') is not None:
+            method_suffix += "_pup"
         if reconstructor_method == 'pinv_lo':
-            if recon_params.get('pupil_modes') is not None:
-                method_suffix += "_pup"
             wfs_weights = recon_params.get('wfs_weights')
             if wfs_weights is not None:
                 method_suffix += "_w" + "-".join(f"{w:.3g}" for w in wfs_weights)
@@ -3201,7 +3432,7 @@ class ParamsManager:
                         f"r0{r0:.3f}_L0{L0:.1f}{zenith_suffix}{slope_suffix}{method_suffix}")
 
         # Add noise parameters only for MMSE
-        if reconstructor_method == 'mmse':
+        if reconstructor_method in ('mmse', 'mmse_lo'):
             if C_noise is not None:
                 rec_filename += "_Cnoise"
             elif noise_variance is None:

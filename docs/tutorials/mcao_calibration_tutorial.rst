@@ -112,38 +112,65 @@ not used when ``noise_variance`` or ``C_noise`` are passed to
 ``compute_tomographic_reconstructor``.
 
 Each sub-section can choose the reconstructor with ``reconstructor_method``:
-``mmse`` (default), ``pinv`` or ``pinv_lo``. A key without effect for the
-chosen method is an error: with ``pinv`` and ``pinv_lo`` the MMSE noise keys
-(``sigma2inNm2``, ``noise_elong_model``, ``naThicknessInM``, ``tGparameter``,
+``mmse`` (default) or ``pinv``, and the LO model with ``lo_tt_plate_scale``
+(``false`` by default, see below). A key without effect for the chosen method
+is an error: with ``pinv`` the MMSE noise keys (``sigma2inNm2``,
+``noise_elong_model``, ``naThicknessInM``, ``tGparameter``,
 ``n_low_modes_zero_filt``) must be removed (or ``sigma2inNm2 <= 0``, all
-the values for a list).
+the values for a list). ``pinv_lo`` is a deprecated alias of ``pinv`` with
+``lo_tt_plate_scale: true`` (same reconstructor, same file names).
 
-``pinv_lo`` is for a 3-NGS LO loop with 2 tip-tilt and 3 plate-scale modes,
-and for its multirate look-up table (``compute_multirate_reconstructors``): it
-reconstructs only what the active NGSs see, tip-tilt with 1 NGS, tip-tilt and
-the cylinder that changes the distance of the 2 stars with 2 NGSs (the other
-plate-scale modes, including the saddle that moves the stars like a field
-rotation, are set to zero), all the modes with 3 NGSs. The cylinder depends
-only on the NGS positions and on the DMs: it is defined by the tilts that
-reference WFSs without rotation, translation and magnification (computed by
-SynIM) see in the NGS directions. It needs exactly 3 WFSs and DM modes
-(``component_type="dm"``: on layers the modes would need a projection on the
-DMs). The NGS weights (``wfs_weights``, > 0, default 1, only their ratios
-matter) weight the slopes of each WFS: a weighted least-squares solution, not
-an MMSE (no noise model: e.g. with WFSs of different subapertures or fields of
-view the weights are the user's choice).
-``reconstructor_method: pinv_lo`` must be set in the yml (the
-argument of ``compute_tomographic_reconstructor`` cannot select it, nor
-contradict the method set in the yml):
+LO model (``lo_tt_plate_scale: true``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+It is for a 3-NGS LO loop with 2 tip-tilt and 3 plate-scale modes, and for its
+multirate look-up table (``compute_multirate_reconstructors``). It needs DM
+modes (``component_type="dm"``: on layers the modes would need a projection on
+the DMs) and, with ``pinv``, exactly 3 WFSs, tip-tilt = modes 0, 1 of the pupil DM and
+plate scale = modes 2, 3, 4 of the altitude DM. The reconstructor always has
+5 rows, tip-tilt and plate scale, in the order SPECULA ``LinearCombination``
+expects.
+
+With ``pinv`` the reconstructor is a least-squares solution of what the active
+NGSs see: tip-tilt with 1 NGS, tip-tilt and the cylinder that changes the
+distance of the 2 stars with 2 NGSs (the other plate-scale modes, including the
+saddle that moves the stars like a field rotation, are set to zero), all the
+modes with 3 NGSs. The cylinder depends only on the NGS positions and on the
+DMs: it is defined by the tilts that reference WFSs without rotation,
+translation and magnification (computed by SynIM) see in the NGS directions.
+The NGS weights (``wfs_weights``, > 0, default 1, only their ratios matter,
+only with ``pinv``) weight the slopes of each WFS: a weighted least-squares
+solution, not an MMSE (no noise model: e.g. with WFSs of different subapertures
+or fields of view the weights are the user's choice).
+
+With ``mmse`` the reconstructor is the MMSE estimate of the same modes, with
+the noise of ``sigma2inNm2`` (one value per WFS if they differ) and a prior on
+the LO modes; no mode is dropped with fewer active NGSs: the prior regularizes
+what they do not see. The prior depends on the Cn2 profile only through
+integrals: tip-tilt (and pupil modes) through the total r0 (covariance of the
+pupil-DM modes), plate scale through the lever arm of the layers. A quadratic
+mode a_l of a layer at height h_l with meta-pupil D_l gives the field-dependent
+tilt of the plate scale p = a_l (h_l / h_ps) (D_ps / D_l)^2 of the altitude DM
+(height h_ps, meta-pupil D_ps), so the plate-scale covariance is the sum over
+the reconstruction layers (``layer<i>`` of the yml, with their Cn2 weights) of
+(h_l / h_ps)^2 (D_ps / D_l)^4 times the covariance of the plate-scale DM modes
+on a disc of diameter D_l (von Karman, L0 included): the layer meta-pupils
+must be sized on the field of the system, as the SynIM workflow does (for
+D_l >> L0 the weight decreases as D_l^-6, an oversized meta-pupil underestimates
+the prior). Tip-tilt and plate scale are uncorrelated. ``sigma2inNm2`` must be
+> 0. In closed loop on residual slopes (no pseudo-open loop) the
+open-loop prior makes it a regularized least squares rather than the optimal
+estimator.
 
 .. code-block:: yaml
 
     reconstruction:
       ngs:
-        reconstructor_method: pinv_lo
+        reconstructor_method: pinv     # or mmse
+        lo_tt_plate_scale: true
         tt_modes: [0, 1]               # columns of the NGS interaction matrix
         plate_scale_modes: [2, 3, 4]
-        wfs_weights: [1.0, 1.0, 0.1]   # optional, default all 1
+        wfs_weights: [1.0, 1.0, 0.1]   # pinv only, optional, default all 1
+        # sigma2inNm2: [1e4, 1e4, 4e4] # mmse only
       ngs_n_modes_dm:  [2, 0, 3]
 
 With 1x1 WFSs only, pupil focus and astigmatisms give no tilt. A WFS with more
@@ -155,20 +182,23 @@ otherwise they would be taken as plate scale. The plate-scale columns are then
 those of the true plate-scale modes, DM_ps,k - c_k DM_pup,k, with no on-axis
 focus/astigmatism (c_k as in SPECULA ``platescale_coeff``, applied at run time
 by ``LinearCombination``); they give only tilts, and the curvature seen by the
-2x2 is that of the pupil modes. The pupil modes are reconstructed when an
-active WFS has more than one subaperture. The reconstructor is split in two
-files: the tip-tilt and plate-scale rows (``..._pinvlo_pup.fits``, for the LO
-loop) and the pupil rows, total on-axis focus and astigmatisms
-(``..._pinvlo_pup_pupil.fits``, e.g. for the focus loop). Both have the slopes
-of all the NGS WFSs as columns; the pupil one has 3 rows, focus and the two
-astigmatisms, in the order of ``pupil_modes``. In a multirate look-up table the
-active-WFS suffix stays the last one (``..._pinvlo_pup_pupil_v101.fits``):
+2x2 is that of the pupil modes. With ``mmse`` the prior correlates the pupil
+modes with the plate scale (the same layer quadratic gives both). With ``pinv``
+the pupil modes are reconstructed when an active WFS has more than one
+subaperture. The reconstructor is split in two files: the tip-tilt and
+plate-scale rows (``..._pinvlo_pup.fits``, ``..._lo_pup_var<...>nm2.fits``
+with ``mmse``, for the LO loop) and the pupil rows, total on-axis focus and
+astigmatisms (same name + ``_pupil``, e.g. for the focus loop). Both have the
+slopes of all the NGS WFSs as columns; the pupil one has 3 rows, focus and the
+two astigmatisms, in the order of ``pupil_modes``. In a multirate look-up table
+the active-WFS suffix stays the last one (``..._pinvlo_pup_pupil_v101.fits``):
 
 .. code-block:: yaml
 
     reconstruction:
       ngs:
-        reconstructor_method: pinv_lo
+        reconstructor_method: pinv
+        lo_tt_plate_scale: true
         tt_modes: [0, 1]               # DM1 modes 0, 1
         pupil_modes: [2, 3, 4]         # DM1 modes 2, 3, 4
         plate_scale_modes: [5, 6, 7]   # DM3 modes 2, 3, 4
