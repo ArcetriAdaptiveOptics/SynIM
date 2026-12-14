@@ -2045,8 +2045,10 @@ def assemble_lo_prior(n_modes, tt_modes, plate_scale_modes, C_tq,
         C[np.ix_(pupil_modes, plate_scale_modes)] = C_qp
         C[np.ix_(plate_scale_modes, pupil_modes)] = C_qp.T
 
+    # relative threshold: a zero block gives eigenvalues of rounding size
+    # (+-eps * max eigenvalue), whose sign depends on the LAPACK build
     eig = np.linalg.eigvalsh(C)
-    if eig[0] <= 0:
+    if eig[0] <= n_modes * np.finfo(np.float64).eps * eig[-1]:
         raise ValueError(f"LO prior not positive definite (eigenvalues {eig}): a mode"
                          f" without turbulence (e.g. no Cn2 above the ground for the"
                          f" plate scale)?")
